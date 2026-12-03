@@ -25,15 +25,19 @@ export default function LanguageSwitcher() {
   }
 
   const activeLanguage = normalizeLanguage(currentLanguage)
+  const languageLabel = (language: { value: string; label: string }) =>
+    language.value === 'system' ? t('common:system') : language.label
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button variant="outline" size="sm" className="w-full justify-between">
-          {SUPPORTED_LANGUAGES.find(
-            (lang: { value: string; label: string }) =>
-              lang.value === activeLanguage
-          )?.label || t('common:english')}
+          {languageLabel(
+            SUPPORTED_LANGUAGES.find(
+              (lang: { value: string; label: string }) =>
+                lang.value === activeLanguage
+            ) || SUPPORTED_LANGUAGES[0]
+          )}
           <ChevronsUpDown className="size-4 shrink-0 text-muted-foreground ml-2" />
         </Button>
       </DropdownMenuTrigger>
@@ -47,7 +51,7 @@ export default function LanguageSwitcher() {
             )}
             onClick={() => changeLanguage(lang.value)}
           >
-            {lang.label}
+            {languageLabel(lang)}
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>

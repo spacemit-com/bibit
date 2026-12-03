@@ -13,10 +13,12 @@ import { useTranslation } from '@/i18n/react-i18next-compat'
 import { toast } from 'sonner'
 import { useState } from 'react'
 import { useAppState } from '@/hooks/useAppState'
+import { useDialogContent } from '@/hooks/useDialogContent'
 
 export default function ErrorDialog() {
   const { t } = useTranslation()
   const errorMessage = useAppState((state) => state.errorMessage)
+  const errorContent = useDialogContent(errorMessage)
   const setErrorMessage = useAppState((state) => state.setErrorMessage)
   const [isCopying, setIsCopying] = useState(false)
   const [isDetailExpanded, setIsDetailExpanded] = useState(true)
@@ -54,7 +56,7 @@ export default function ErrorDialog() {
             <div>
               <DialogTitle>{t('common:error')}</DialogTitle>
               <DialogDescription className="mt-1 text-main-view-fg/70">
-                {errorMessage?.title ?? t('common:errorDialog.titleFallback')}
+                {errorContent?.title ?? t('common:errorDialog.titleFallback')}
               </DialogDescription>
             </div>
           </div>
@@ -84,11 +86,11 @@ export default function ErrorDialog() {
                   }
                 }}
               >
-                {errorMessage?.message}
+                {errorContent?.message}
               </div>
             )}
           </div>
-          <span className="text-sm text-main-view-fg/60">{errorMessage?.subtitle}</span>
+          <span className="text-sm text-main-view-fg/60">{errorContent?.subtitle}</span>
         </div>
 
         <DialogFooter className="flex flex-col gap-2 sm:flex-row sm:justify-end">

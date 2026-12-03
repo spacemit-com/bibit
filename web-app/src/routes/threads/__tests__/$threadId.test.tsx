@@ -5,8 +5,9 @@ import { render, screen, act, waitFor, fireEvent } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import React from 'react'
 import type { SessionFeed } from '@/hooks/useSessionFeed'
+import { useFileSummary, type FileSummarySender } from '@/components/FileSummaryContext'
 
-const sessionView = vi.hoisted(() => ({ status: 'ready', ready: true, halted: false, error: '', waiting: false, messages: [] as any[], pending: [] as any[], send: vi.fn(), stop: vi.fn(), changeHistory: vi.fn(), switchVersion: vi.fn(), feed: undefined as SessionFeed | undefined, loadOlder: vi.fn(), anchored: false, args: [] as unknown[] }))
+const sessionView = vi.hoisted(() => ({ status: 'ready', ready: true, halted: false, error: '', waiting: false, messages: [] as any[], pending: [] as any[], pendingHistory: null as Record<string, unknown> | null, retryHistory: vi.fn(), retry: vi.fn(), send: vi.fn(), stop: vi.fn(), changeHistory: vi.fn(), switchVersion: vi.fn(), feed: undefined as SessionFeed | undefined, loadOlder: vi.fn(), anchored: false, args: [] as unknown[] }))
 vi.mock('@/hooks/useSessionConversation', () => ({
   useSessionConversation: (...args: unknown[]) => {
     sessionView.args = args
@@ -14,11 +15,6 @@ vi.mock('@/hooks/useSessionConversation', () => ({
   },
 }))
 
-const knowledge = vi.hoisted(() => ({ retrieve: vi.fn() }))
-vi.mock('@/lib/knowledge-retrieval', async (importOriginal) => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  retrieveKnowledge: knowledge.retrieve,
-}))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn(), message: vi.fn() } }))
 
 // -----------------------------------------------------------------------------
@@ -165,6 +161,8 @@ const h = vi.hoisted(() => {
   useMessageQueueMock.getState = () => messageQueueState
 
   return {
+    runtimeId: 'bianbu' as string | undefined,
+    summarySend: undefined as FileSummarySender | undefined,
     mockSendMessage,
     mockRegenerate,
     mockStop,
@@ -277,6 +275,7 @@ vi.mock('@/stores/runtime-store', () => ({
   useRuntimeStore: (selector: any) =>
     selector({
       enabled: h.runtimeEnabled,
+      runtimeId: h.runtimeId,
       capabilities: { sessionEvents: false, ...h.runtimeCapabilities },
     }),
 }))
@@ -287,8 +286,15 @@ vi.mock('@/lib/coordinated-stop', () => ({
 }))
 
 vi.mock('@/containers/ChatInput', () => ({
-  default: ({ onSubmit, onStop, chatStatus }: any) => (
-    <div data-testid="chat-input">
+  default: ({ onSubmit, onStop, chatStatus, surface }: {
+    onSubmit: (...args: unknown[]) => void
+    onStop: () => void
+    chatStatus?: string
+    surface?: string
+  }) => {
+    h.summarySend = useFileSummary().send
+    return (
+    <div data-testid="chat-input" data-surface={surface ?? 'main'}>
       <span data-testid="chat-status">{chatStatus}</span>
       <button
         data-testid="chat-send"
@@ -306,6 +312,20 @@ vi.mock('@/containers/ChatInput', () => ({
         stop
       </button>
     </div>
+    )
+  },
+}))
+
+// 气泡串自带测试（components/__tests__/OverlayBubbleStack.test.tsx）；这里只关心
+// 路由什么时候把它换上来，所以按既有的重组件桩法记录它拿到的入参。
+vi.mock('@/components/OverlayBubbleStack', () => ({
+  OverlayBubbleStack: ({ messages, status }: any) => (
+    <div
+      data-testid="overlay-bubble-stack"
+      data-status={status}
+      data-count={messages.length}
+      data-messages={JSON.stringify(messages)}
+    />
   ),
 }))
 
@@ -558,6 +578,8 @@ const renderComponent = () => {
 describe('ThreadDetail route', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    h.runtimeId = 'bianbu'
+    h.summarySend = undefined
     useVoiceInputStore.setState({ pending: [], readyId: undefined, mode: 'voice', phase: 'idle', error: '' })
     h.mockInvoke.mockReset().mockImplementation((command: string) => {
       if (command === 'runtime_messages_list') return Promise.resolve([])
@@ -571,6 +593,9 @@ describe('ThreadDetail route', () => {
     sessionView.error = ''
     sessionView.waiting = false
     sessionView.pending = []
+    sessionView.pendingHistory = null
+    sessionView.retryHistory.mockReset().mockResolvedValue(undefined)
+    sessionView.retry.mockReset()
     sessionView.feed = undefined
     sessionView.anchored = false
     sessionView.args = []
@@ -684,6 +709,30 @@ describe('ThreadDetail route', () => {
     expect(screen.getByTestId('chat-status')).toHaveTextContent('ready')
   })
 
+  it.each(['builtin', 'expert-b'])('会话 %s 的 Runtime 操作始终排在助手名称左侧', async agentId => {
+    h.runtimeCapabilities = { sessionEvents: true }
+    h.threadsState.threads['thread-1'].model = { id: agentId, provider: 'runtime' }
+    h.mockInvoke.mockImplementation(async (name: string) => name === 'runtime_agents_list' ? [
+      { id: 'builtin', name: 'BibitEdgeAssistant', origin: 'system', available: true },
+      { id: 'expert-b', name: 'KnowledgeAssistant', zhName: '知识助手', enName: 'Knowledge Assistant', available: true },
+    ] : name === 'runtime_target_identity'
+      ? { targetId: 'target-a', runtimeEpoch: 'e1' }
+      : name === 'runtime_messages_list' ? [] : true)
+    renderComponent()
+    const controls = screen.getByTestId('runtime-controls')
+    // 默认和专家会话共享同一个左侧插槽，名称出现时不把操作推到右侧。
+    expect(controls.parentElement?.firstElementChild).toBe(controls)
+    if (agentId === 'expert-b') {
+      const chip = await screen.findByTestId('session-expert-chip')
+      expect(controls.nextElementSibling).toBe(chip)
+      expect(chip.parentElement?.lastElementChild).toBe(chip)
+      expect(chip).toHaveTextContent('Knowledge Assistant')
+    } else {
+      await act(async () => {})
+      expect(screen.queryByTestId('session-expert-chip')).not.toBeInTheDocument()
+    }
+  })
+
   it('hides the full page header inside the status popup surface', () => {
     h.windowSurface = 'status-popup'
     renderComponent()
@@ -691,11 +740,32 @@ describe('ThreadDetail route', () => {
     expect(screen.getByTestId('chat-input')).toBeInTheDocument()
   })
 
+  it.each(['bianbu', 'hermes', undefined])('总结 provider 使用当前权威 runtimeId=%s，不猜默认值', async runtimeId => {
+    h.runtimeCapabilities = { sessionEvents: true }
+    h.runtimeId = runtimeId
+    sessionView.feed = {
+      targetId: 'target-1', runtimeEpoch: 'epoch-1', sessionId: 'thread-1',
+      events: [], hiddenRunIds: [], baseSeq: 0, lastSeq: 0,
+      hasMore: false, connectionStatus: 'connected',
+    }
+    renderComponent()
+    const scope = { targetId: 'target-1', sessionId: 'thread-1', runtimeId: 'bianbu' }
+    const reference = { device_id: 'd1', path: '/docs/a.txt', version: 'v1' }
+    if (runtimeId === 'bianbu') {
+      expect(h.summarySend).toBeDefined()
+      await act(async () => { await h.summarySend!(scope, reference) })
+      expect(sessionView.send).toHaveBeenCalledWith('BIBIT_FILE_SUMMARY_V1\n' + JSON.stringify(reference), undefined, [], expect.objectContaining({ enableKnowledge: false }))
+    } else {
+      if (h.summarySend) await expect(h.summarySend(scope, reference)).rejects.toThrow()
+      expect(sessionView.send).not.toHaveBeenCalled()
+    }
+  })
+
   it('读取仍在进行时显示加载态', () => {
     h.runtimeCapabilities = { sessionEvents: true }
     sessionView.ready = false
     renderComponent()
-    expect(screen.getByText('Reading session…')).toBeInTheDocument()
+    expect(screen.getByText('Loading conversation…')).toBeInTheDocument()
   })
 
   it('读取停止后不再显示加载态，改为明确的停止提示', () => {
@@ -704,9 +774,26 @@ describe('ThreadDetail route', () => {
     sessionView.halted = true
     sessionView.error = '初始化事件缓冲已满，读取已暂停；请重试读取权威会话窗口'
     renderComponent()
-    expect(screen.queryByText('Reading session…')).not.toBeInTheDocument()
-    expect(screen.getByText('Session reading stopped, input is disabled; retry reading the session.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Retry reading the session' })).toBeInTheDocument()
+    expect(screen.queryByText('Loading conversation…')).not.toBeInTheDocument()
+    expect(screen.getByText("Couldn't load the conversation. Sending is disabled. Select Reload conversation to try again.")).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reload conversation' })).toBeInTheDocument()
+  })
+
+  it('历史操作重试与重新加载对话使用明确名称并调用各自操作', async () => {
+    h.runtimeCapabilities = { sessionEvents: true, historyOperations: true }
+    sessionView.error = 'History operation result is unconfirmed'
+    sessionView.pendingHistory = { operationId: 'operation-1', action: 'delete', messageId: 'message-1' }
+    renderComponent()
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'Retry the original action' }).click()
+    })
+    expect(sessionView.retryHistory).toHaveBeenCalledTimes(1)
+    expect(sessionView.retry).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reload conversation' }))
+    expect(sessionView.retry).toHaveBeenCalledTimes(1)
+    expect(sessionView.retryHistory).toHaveBeenCalledTimes(1)
   })
 
   it.each([
@@ -907,17 +994,110 @@ describe('ThreadDetail route', () => {
     }
   )
 
-  it('voice auto-send reuses the thread but leaves keyboard attachments untouched', async () => {
+  it('快捷对话浮窗固定键盘会话视图，残留语音态不再切成气泡串', async () => {
+    h.windowSurface = 'voice-overlay'
+    h.chatState.messages = [
+      { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'hi' }] },
+      { id: 'a1', role: 'assistant', parts: [{ type: 'text', text: 'yo' }] },
+    ]
+    // 升级前持久化/迟到事件可能把 store 写成 voice；输入区仍固定键盘。
+    useVoiceInputStore.setState({ mode: 'voice' })
+    renderComponent()
+
+    expect(await screen.findByTestId('message-u1')).toBeInTheDocument()
+    expect(screen.getByTestId('message-a1')).toBeInTheDocument()
+    expect(screen.queryByTestId('overlay-bubble-stack')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('voice-composer')).not.toBeInTheDocument()
+    expect(screen.getByTestId('chat-input')).toHaveAttribute('data-surface', 'overlay')
+  })
+
+  it('快捷对话浮窗复用 sending 总结输入，回执落地后不重复', async () => {
+    const status = 'sending'
+    h.windowSurface = 'voice-overlay'
+    h.runtimeCapabilities = { sessionEvents: true }
+    const raw = 'BIBIT_FILE_SUMMARY_V1\n{"device_id":"d1","path":"/docs/a.txt","version":"v1"}'
+    sessionView.pending = [{ targetId: 'target-1', sessionId: 'thread-1', messageId: 'summary-1', content: raw, status }]
+    const view = renderComponent()
+    // 键盘会话视图把排队中的总结渲染成一条待发送消息，不经过语音气泡串。
+    expect(await screen.findByTestId('message-summary-1')).toBeInTheDocument()
+    expect(screen.getByText('Sending')).toBeInTheDocument()
+    expect(screen.queryByTestId('overlay-bubble-stack')).not.toBeInTheDocument()
+    expect(sessionView.pending[0].content).toBe(raw)
+    // 回执落地后会话清掉 pending，只剩权威消息一份。
+    sessionView.messages = [{ id: 'summary-1', role: 'user', parts: [{ type: 'text', text: raw }] }]
+    sessionView.pending = []
+    const Component = Route.component as React.ComponentType
+    view.rerender(<Component />)
+    await waitFor(() => expect(screen.getAllByTestId('message-summary-1')).toHaveLength(1))
+  })
+
+  it.each(['failed', 'unknown'])('浮窗旧 %s 总结保留状态与重试，不打断新回复', async status => {
+    h.windowSurface = 'voice-overlay'
+    h.runtimeCapabilities = { sessionEvents: true }
+    const raw = 'BIBIT_FILE_SUMMARY_V1\n{"device_id":"d1","path":"/docs/a.txt","version":"v1"}'
+    const input = { targetId: 'target-1', sessionId: 'thread-1', messageId: 'old-summary', content: raw, status }
+    sessionView.pending = [input]
+    sessionView.messages = [
+      { id: 'new-question', role: 'user', parts: [{ type: 'text', text: '新问题' }] },
+      { id: 'new-answer', role: 'assistant', parts: [{ type: 'text', text: '新回复' }] },
+    ]
+    sessionView.status = 'streaming'
+    const view = renderComponent()
+    expect(await screen.findByTestId('message-old-summary')).toBeInTheDocument()
+    expect(screen.getByTestId('message-new-answer')).toBeInTheDocument()
+    expect(screen.getByText(status === 'failed' ? 'Failed to send' : "We couldn't confirm delivery. Select Send again to retry.")).toBeInTheDocument()
+    await act(async () => screen.getByRole('button', { name: 'Send again' }).click())
+    expect(sessionView.send).toHaveBeenCalledWith(raw, input)
+    sessionView.messages = [...sessionView.messages, { id: 'old-summary', role: 'user', parts: [{ type: 'text', text: raw }] }]
+    sessionView.pending = []
+    const Component = Route.component as React.ComponentType
+    view.rerender(<Component />)
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Send again' })).not.toBeInTheDocument())
+  })
+
+  it('浮窗输入区固定不压缩，给截图草稿留出滚动空间', () => {
+    h.windowSurface = 'voice-overlay'
+    useVoiceInputStore.setState({ mode: 'keyboard' })
+    renderComponent()
+
+    expect(screen.getByTestId('chat-input')).toHaveAttribute('data-surface', 'overlay')
+    expect(screen.getByTestId('chat-input').closest('.py-4')).toHaveClass('shrink-0')
+  })
+
+  it('浮窗切到键盘态回到会话视图，气泡串不被渲染', async () => {
+    h.windowSurface = 'voice-overlay'
+    h.chatState.messages = [
+      { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'hi' }] },
+    ]
+    useVoiceInputStore.setState({ mode: 'keyboard' })
+    renderComponent()
+
+    expect(screen.queryByTestId('overlay-bubble-stack')).not.toBeInTheDocument()
+    expect(screen.getByTestId('message-u1')).toBeInTheDocument()
+  })
+
+  it('浮窗键盘输入可直接发送，与会话共用同一提交链路', async () => {
+    h.windowSurface = 'voice-overlay'
+    renderComponent()
+    expect(screen.getByTestId('chat-input')).toHaveAttribute('data-surface', 'overlay')
+    await act(async () => { screen.getByTestId('chat-send').click() })
+    await waitFor(() => expect(h.mockSendMessage).toHaveBeenCalled())
+  })
+
+  it('迟到的语音转写结果不会在浮窗自动提交', async () => {
     h.windowSurface = 'voice-overlay'
     h.runtimeEnabled = false
     const id = crypto.randomUUID()
     useVoiceInputStore.setState({ pending: [{ id, sessionId: 'thread-1', text: '语音输入' }], readyId: id })
     renderComponent()
-    await waitFor(() => expect(h.mockSendMessage).toHaveBeenCalledOnce())
-    expect(h.mockSendMessage).toHaveBeenCalledWith(expect.objectContaining({ parts: [{ type: 'text', text: '语音输入' }] }))
-    expect(h.attachmentsState.clearAttachments).not.toHaveBeenCalled()
-    expect(screen.queryByTestId('header-page')).not.toBeInTheDocument()
-    expect(screen.getByTestId('voice-composer')).toBeInTheDocument()
+    expect(screen.getByTestId('chat-input')).toHaveAttribute('data-surface', 'overlay')
+    // 输入区固定键盘，没有 VoiceComposer，也就没有转写自动发送的挂载点。
+    expect(screen.queryByTestId('voice-composer')).not.toBeInTheDocument()
+    await act(async () => { await Promise.resolve() })
+    expect(h.mockSendMessage).not.toHaveBeenCalled()
+    // 迟到的 pending 仍留在 store，不会被静默消费后当成用户输入。
+    expect(useVoiceInputStore.getState().pending).toHaveLength(1)
   })
 
   it('submits user text via ChatInput -> sendMessage', async () => {
@@ -940,7 +1120,7 @@ describe('ThreadDetail route', () => {
     expect(screen.queryByTestId('message-old-message')).not.toBeInTheDocument()
     await act(async () => { screen.getByTestId('chat-send').click() })
     screen.getByTestId('chat-stop').click()
-    expect(sessionView.send).toHaveBeenCalledWith('hello world', undefined, [], [], false)
+    expect(sessionView.send).toHaveBeenCalledWith('hello world', undefined, [], [])
     expect(sessionView.stop).toHaveBeenCalled()
     expect(h.mockSendMessage).not.toHaveBeenCalled()
     expect(h.messagesState.addMessage).not.toHaveBeenCalled()
@@ -948,12 +1128,21 @@ describe('ThreadDetail route', () => {
     expect(h.mockInvoke).not.toHaveBeenCalledWith('runtime_start')
   })
 
-  it('Session 路径把知识库开关交给共享发送层，不在路由层检索', async () => {
+  it('Session 路径忽略旧知识库参数，原文交给共享发送层', async () => {
     h.runtimeCapabilities = { sessionEvents: true, durableSessions: true }
     renderComponent()
     await act(async () => { screen.getByTestId('chat-send-kb').click() })
-    expect(sessionView.send).toHaveBeenCalledWith('怎么装驱动', undefined, [], [], true)
-    expect(knowledge.retrieve).not.toHaveBeenCalled()
+    expect(sessionView.send).toHaveBeenCalledWith('怎么装驱动', undefined, [], [])
+    expect(h.mockInvoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
+  })
+
+  it('旧 Run 路径忽略知识库参数并直接发送原文', async () => {
+    renderComponent()
+    await act(async () => { screen.getByTestId('chat-send-kb').click() })
+    expect(h.mockSendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      parts: expect.arrayContaining([{ type: 'text', text: '怎么装驱动' }]),
+    }))
+    expect(h.mockInvoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
   })
 
   it.each(['edit', 'del', 'regen', 'continue'])('Session 历史保留原消息操作：%s', async (action) => {
@@ -991,10 +1180,41 @@ describe('ThreadDetail route', () => {
     expect(screen.getByTestId('message-unknown-1')).toHaveAttribute('data-content', '原始问题')
     expect(screen.queryByText(input.content)).not.toBeInTheDocument()
     expect(screen.getByTestId('message-unknown-1')).toBeInTheDocument()
-    expect(screen.getByText('Delivery result unknown, retry as-is')).toBeInTheDocument()
-    await act(async () => screen.getByRole('button', { name: 'Retry as-is' }).click())
+    expect(screen.getByText("We couldn't confirm delivery. Select Send again to retry.")).toBeInTheDocument()
+    await act(async () => screen.getByRole('button', { name: 'Send again' }).click())
     expect(sessionView.send).toHaveBeenCalledWith(input.content, input)
     expect(h.mockSendMessage).not.toHaveBeenCalled()
+  })
+
+  it('shows the Runtime rejection once below the matching pending message, not as a reload alert', async () => {
+    const { sessionCommandFailure } = await import('@/lib/session-command-failure')
+    const { default: i18n } = await import('@/i18n/setup')
+    h.runtimeCapabilities = { sessionEvents: true, durableSessions: true }
+    const failure = sessionCommandFailure('send', { code: 'session_conflict', details: { httpStatus: 409, backendCode: 'global_model_required' } })
+    const input = { targetId: 'target-a', sessionId: 'thread-1', messageId: 'failed-1', content: 'Keep this draft', skillIds: [], status: 'failed', failure }
+    sessionView.pending = [input]
+    renderComponent()
+    const bubble = screen.getByTestId('message-failed-1')
+    const reason = screen.getAllByText(i18n.t('chat:sessionGlobalModelRequired'))
+    expect(reason).toHaveLength(1)
+    expect(bubble.nextElementSibling).toContainElement(reason[0])
+    expect(screen.queryByRole('button', { name: i18n.t('chat:retryReadSession') })).not.toBeInTheDocument()
+    await act(async () => screen.getByRole('button', { name: i18n.t('chat:retryAsIs') }).click())
+    expect(sessionView.send).toHaveBeenCalledWith(input.content, input)
+  })
+
+  it('keeps the rejected message visible without offering to resend to a missing conversation', async () => {
+    const { sessionCommandFailure } = await import('@/lib/session-command-failure')
+    const { default: i18n } = await import('@/i18n/setup')
+    h.runtimeCapabilities = { sessionEvents: true, durableSessions: true }
+    const failure = sessionCommandFailure('send', { code: 'run_failed', details: { httpStatus: 404, backendCode: 'not_found' } })
+    sessionView.pending = [{ targetId: 'target-a', sessionId: 'thread-1', messageId: 'missing-session', content: 'Keep this unsent message', status: 'failed', failure, retryUnavailable: true }]
+    renderComponent()
+    const reason = screen.getByText(i18n.t('chat:sessionSendNotFound'))
+    expect(screen.getByTestId('message-missing-session').nextElementSibling).toContainElement(reason)
+    expect(screen.queryByText(i18n.t('trace:diagnostic.run_failed'))).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: i18n.t('chat:retryAsIs') })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: i18n.t('chat:retryReadSession') })).not.toBeInTheDocument()
   })
 
   it('invokes the local transport stop for non-Runtime chats', () => {

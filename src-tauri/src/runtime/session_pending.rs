@@ -18,6 +18,8 @@ pub struct PendingInput {
     pub skill_ids: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<super::SessionAttachmentRef>,
+    #[serde(default)]
+    pub request_kind: Option<super::FileRequestKind>,
 }
 
 fn failure(message: &str) -> RuntimeError {
@@ -80,7 +82,7 @@ pub fn persist(root: &Path, input: &PendingInput) -> Result<(), RuntimeError> {
         || input
             .attachments
             .iter()
-            .any(|item| item.resource_id.trim().is_empty())
+            .any(|item| item.file_path.trim().is_empty())
     {
         let mut error =
             RuntimeError::new(RuntimeErrorCode::RunFailed, "输入标识、正文或技能参数无效");
@@ -216,6 +218,7 @@ mod tests {
             content: "恢复输入".into(),
             skill_ids: vec![],
             attachments: vec![],
+            request_kind: None,
         };
         let unknown = PendingInput {
             message_id: "unknown".into(),
@@ -272,6 +275,7 @@ mod tests {
             content: "恢复输入".into(),
             skill_ids: vec!["skill".into()],
             attachments: vec![],
+            request_kind: None,
         };
         persist(&root, &input).unwrap();
         persist(&root, &input).unwrap();
@@ -292,6 +296,51 @@ mod tests {
         );
         remove(&root, "target-a", "same-session", "message-1").unwrap();
         assert!(list(&root, "target-a", "same-session").unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_record_without_request_kind_stays_ordinary() {
+        let root = std::env::temp_dir().join(format!("bibit-pending-{}", uuid::Uuid::new_v4()));
+        let input = PendingInput {
+            target_id: "target-a".into(),
+            session_id: "session-a".into(),
+            message_id: "legacy".into(),
+            content: "旧版本输入".into(),
+            skill_ids: vec![],
+            attachments: vec![],
+            request_kind: None,
+        };
+        persist(&root, &input).unwrap();
+        let path = record_path(&root, "target-a", "session-a", "legacy");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("requestKind");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            list(&root, "target-a", "session-a").unwrap(),
+            vec![input]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn typed_record_survives_restart() {
+        let root = std::env::temp_dir().join(format!("bibit-pending-{}", uuid::Uuid::new_v4()));
+        let input = PendingInput {
+            target_id: "target-a".into(),
+            session_id: "session-a".into(),
+            message_id: "typed".into(),
+            content: "总结请求".into(),
+            skill_ids: vec![],
+            attachments: vec![],
+            request_kind: Some(super::super::FileRequestKind::FileSummary),
+        };
+        persist(&root, &input).unwrap();
+        assert_eq!(
+            list(&root, "target-a", "session-a").unwrap(),
+            vec![input]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

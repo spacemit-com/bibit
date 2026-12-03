@@ -24,7 +24,7 @@ Rules-Requires-Root: no
 
 Package: bi-bit
 Architecture: riscv64
-Depends: ${shlibs:Depends}, ${misc:Depends}, bibit-voice, bibit-runtime-plugin, bibit-filesearch-plugin, bibit-agenthub-plugin, bibit-memory-plugin, bianbu-agent-runtime, libgtk-layer-shell0, libegl1, libgles2, libwebkit2gtk-4.1-0, libgtk-3-0t64, libayatana-appindicator3-1, libegl-pvr0 [riscv64], libgbm1-pvr [riscv64], libgl1-pvr-dri [riscv64], libglapi-pvr [riscv64]
+Depends: ${shlibs:Depends}, ${misc:Depends}, bibit-voice, bibit-runtime-plugin, bibit-filesearch-plugin, bibit-agenthub-plugin, bibit-memory-plugin, bianbu-agent-runtime (>= 0.1.200), libgtk-layer-shell0, libegl1, libgles2, libwebkit2gtk-4.1-0, libgtk-3-0t64, libayatana-appindicator3-1, libegl-pvr0 [riscv64], libgbm1-pvr [riscv64], libgl1-pvr-dri [riscv64], libglapi-pvr [riscv64]
 Description: BiBit desktop assistant frontend
  Tauri desktop frontend with CLI, status popup and Hermes ACP integration.
  On Bianbu riscv64 systems, EGL/GLES and PowerVR packages are supplied by

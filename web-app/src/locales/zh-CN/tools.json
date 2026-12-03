@@ -1,4 +1,10 @@
 {
+  "timeConfirmation": {
+    "title": "需要关闭自动校时",
+    "impact": "确认后将关闭 NTP 自动校时并设置指定日期或时间。成功后自动校时保持关闭；取消不会修改任何设置。",
+    "confirm": "关闭自动校时并继续",
+    "cancel": "取消"
+  },
   "toolApproval": {
     "title": "需要工具批准",
     "securityNotice": "此工具想要执行一个操作。请审查并批准。",
@@ -8,6 +14,10 @@
     "description": "助手想要使用 <strong>{{toolName}}</strong>",
     "needsApproval": "此工具需要您的批准才能运行。",
     "parameters": "工具参数",
-    "permissionScope": "授予的权限仅适用于此对话。"
+    "permissionScope": "授予的权限仅适用于此对话。",
+    "noRollback": "当前不提供快照与自动回滚：此操作执行后无法自动恢复，请确认影响。"
+  },
+  "toolError": {
+    "unsupportedAction": "当前不支持该操作：{{detail}}"
   }
 }

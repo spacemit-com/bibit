@@ -11,6 +11,7 @@ import { AlertTriangle, ChevronDown, ChevronUp, ExternalLink } from 'lucide-reac
 import { useTranslation } from '@/i18n/react-i18next-compat'
 import { events, AppEvent } from '@janhq/core'
 import { useEffect, useState } from 'react'
+import { useDialogContent } from '@/hooks/useDialogContent'
 
 type VerificationFailedPayload = {
   backend: string
@@ -162,6 +163,7 @@ function getInstallRecommendations(
 export default function MissingDependenciesDialog() {
   const { t } = useTranslation()
   const [payload, setPayload] = useState<VerificationFailedPayload | undefined>()
+  const content = useDialogContent(payload)
   const [showRawLibs, setShowRawLibs] = useState(false)
 
   useEffect(() => {
@@ -175,11 +177,11 @@ export default function MissingDependenciesDialog() {
     }
   }, [])
 
-  const displayName = payload ? getBackendDisplayName(payload.backend, t) : ''
-  const { recommendations, uncovered } = payload
-    ? getInstallRecommendations(payload.missingLibraries, payload.backend, t)
+  const displayName = content ? getBackendDisplayName(content.backend, t) : ''
+  const { recommendations, uncovered } = content
+    ? getInstallRecommendations(content.missingLibraries, content.backend, t)
     : { recommendations: [], uncovered: [] }
-  const allRawLibs = payload?.missingLibraries ?? []
+  const allRawLibs = content?.missingLibraries ?? []
 
   return (
     <Dialog

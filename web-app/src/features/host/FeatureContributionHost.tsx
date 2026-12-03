@@ -15,6 +15,7 @@ import {
   type FeatureSettingsProps,
 } from '@bibit/feature-sdk'
 import { FeatureErrorBoundary } from './FeatureErrorBoundary'
+import { FeatureContributionReady } from './FeatureContributionReady'
 import { loadFeatureModule, retryFeatureModule } from './loadFeatureModule'
 import {
   desktopMainFeatureRegistry,
@@ -191,7 +192,9 @@ export function FeatureContributionHost({
       >
         <Suspense fallback={<Skeleton aria-label={t('common:loadingFeature')} className="h-24 w-full" />}>
           <FeatureHostApiProvider value={hostApi}>
-            <LoadedContribution {...props} />
+            <FeatureContributionReady featureId={featureId} kind={kind} contributionId={contribution.contributionId} subpath={subpath} search={search}>
+              <LoadedContribution {...props} />
+            </FeatureContributionReady>
           </FeatureHostApiProvider>
         </Suspense>
       </FeatureErrorBoundary>

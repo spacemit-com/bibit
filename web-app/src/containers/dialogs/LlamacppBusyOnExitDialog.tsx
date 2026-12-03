@@ -5,6 +5,7 @@ import { AlertTriangle } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { useAppState } from '@/hooks/useAppState'
+import { useDialogContent } from '@/hooks/useDialogContent'
 import { isPlatformTauri } from '@/lib/platform/utils'
 import {
   Dialog,
@@ -20,6 +21,7 @@ import { useTranslation } from '@/i18n/react-i18next-compat'
 export default function LlamacppBusyOnExitDialog() {
   const { t } = useTranslation()
   const [busyModels, setBusyModels] = useState<string[] | null>(null)
+  const modelContent = useDialogContent(busyModels)
   const [forcing, setForcing] = useState(false)
 
   useEffect(() => {
@@ -96,10 +98,10 @@ export default function LlamacppBusyOnExitDialog() {
           </div>
         </DialogHeader>
 
-        {busyModels && busyModels.length > 0 && (
+        {modelContent && modelContent.length > 0 && (
           <div className="bg-main-view-fg/2 p-2 border border-main-view-fg/5 rounded-lg text-sm text-main-view-fg/70 max-h-[150px] overflow-y-auto">
             <ul className="list-disc pl-5 space-y-1 break-all">
-              {busyModels.map((id) => (
+              {modelContent.map((id) => (
                 <li key={id}>{id}</li>
               ))}
             </ul>

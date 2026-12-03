@@ -1,13 +1,14 @@
 import { useVoiceSubmission } from '../useVoiceSubmission'
 import { useVoiceInputStore } from '@/stores/voice-input-store'
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { SessionFeed } from '../useSessionFeed'
 
-const h = vi.hoisted(() => ({ invoke: vi.fn(), loadOlder: vi.fn(), observe: vi.fn(), feed: undefined as SessionFeed | undefined, epoch: 'e1', selection: {} as Record<string, unknown> }))
+const h = vi.hoisted(() => ({ invoke: vi.fn(), toastError: vi.fn(), loadOlder: vi.fn(), observe: vi.fn(), feed: undefined as SessionFeed | undefined, epoch: 'e1', selection: {} as Record<string, unknown> }))
 vi.mock('../useThreads', () => ({ useThreads: { setState: (value: object) => Object.assign(h.selection, value), getState: () => h.selection } }))
 vi.mock('@/features/conversation/runtimePermissionController', () => ({ observeRuntimePermission: h.observe }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }))
+vi.mock('sonner', () => ({ toast: { error: h.toastError } }))
 vi.mock('@/stores/runtime-store', () => ({ useRuntimeStore: (select: any) => select({ runtimeEpoch: h.epoch, runtimeId: 'bianbu' }) }))
 vi.mock('../useSessionFeed', () => ({ useSessionFeed: (_id: string, _epoch: string, enabled: boolean) => ({ feed: enabled ? h.feed : undefined, error: '', loadOlder: h.loadOlder, retry: vi.fn() }) }))
 import { useSessionConversation } from '../useSessionConversation'
@@ -18,10 +19,15 @@ import { sessionTitleKey, sessionTitleRequests } from '@/lib/session-title'
 import { useConversationSyncStore } from '@/stores/conversation-sync-store'
 import { saveSessionKnowledge } from '@/lib/session-knowledge'
 import { useSessionExecutionStore } from '@/stores/session-execution-store'
+import { useChatAttachments } from '@/hooks/useChatAttachments'
+import { resetScreenshotDiscardCache } from '@/lib/screenshot-drafts'
+import i18n from '@/i18n/setup'
 
 beforeEach(() => {
+  resetScreenshotDiscardCache()
   localStorage.clear()
   sessionStorage.clear()
+  useChatAttachments.setState({ attachmentsByThread: {} })
   useSessionExecutionStore.setState({ executions: {} })
   sessionTitleRequests.clear()
   usePrompt.getState().resetPrompt()
@@ -29,6 +35,7 @@ beforeEach(() => {
   h.selection = {}
   h.loadOlder.mockReset().mockResolvedValue(true)
   h.observe.mockReset()
+  h.toastError.mockReset()
   h.epoch = 'e1'
   h.feed = { targetId: 'target-a', runtimeEpoch: 'e1', sessionId: 's1', events: [], hiddenRunIds: [], baseSeq: 0, lastSeq: 0, hasMore: false, connectionStatus: 'connected' }
   h.invoke.mockReset().mockImplementation(async (name: string) => {
@@ -36,6 +43,50 @@ beforeEach(() => {
     if (name === 'runtime_session_pending' || name === 'runtime_sessions_list') return []
     return { accepted: true, status: 'claimed' }
   })
+})
+
+it('旧会话的全局模型缺失只显示配置引导，仍按明确未提交处理', async () => {
+  h.invoke.mockImplementation(async (name: string) => {
+    if (name === 'runtime_controller_acquire') return { accepted: true, duplicate: false }
+    if (name === 'runtime_session_pending' || name === 'runtime_sessions_list') return []
+    if (name === 'runtime_session_submit') throw {
+      code: 'session_conflict', message: 'Raw diagnostics',
+      details: { backendCode: 'global_model_required', httpStatus: 409, backendDetails: { agent_id: 'expert-1' } },
+    }
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {
+    await expect(view.result.current.send('保留原消息')).rejects.toMatchObject({ submissionDefinite: true })
+  })
+  expect(view.result.current.error).toBe('')
+  expect(view.result.current.pending).toEqual([expect.objectContaining({
+    content: '保留原消息', status: 'failed', failure: expect.objectContaining({ fallback: 'chat:sessionGlobalModelRequired' })
+  })])
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')).toHaveLength(1)
+})
+
+it('发送端确认会话不存在时保留失败消息、禁用原样重试并释放本地忙碌状态', async () => {
+  const originalInvoke = h.invoke.getMockImplementation()!
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'runtime_session_submit') throw {
+      code: 'run_failed', message: 's1',
+      details: { backendCode: 'not_found', httpStatus: 404, backendDetails: {} },
+    }
+    return originalInvoke(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {
+    await expect(view.result.current.send('保留未发送的消息')).rejects.toMatchObject({ submissionDefinite: true })
+  })
+  expect(view.result.current.pending).toEqual([expect.objectContaining({
+    content: '保留未发送的消息', status: 'failed', retryUnavailable: true,
+    failure: expect.objectContaining({ fallback: 'chat:sessionSendNotFound' }),
+  })])
+  expect(view.result.current.messages).toEqual([])
+  expect(view.result.current.error).toBe('')
+  expect(view.result.current.status).toBe('ready')
+  expect(localStorage.getItem(`bibit:session-input:${JSON.stringify(['target-a', 's1'])}`)).toBeNull()
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')).toHaveLength(1)
 })
 
 it('Runtime 执行视图报告运行中时，没有助手事件也保持 streaming', async () => {
@@ -123,6 +174,16 @@ it('首条消息仅在绑定目标发送一次，接受后清理暂存', async (
   expect(usePrompt.getState().prompt).toBe('')
 })
 
+it('新会话首条输入携带已确认上传的截图引用，不丢图片', async () => {
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'first-shot', text: '看这张图',
+    files: [{ filePath: 'attachments/shot.png', fileName: 'shot.png', fileType: 'image' }] }))
+  renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  expect(h.invoke).toHaveBeenCalledWith('runtime_session_submit', { request: expect.objectContaining({
+    sessionId: 's1', content: '看这张图', attachments: [{ filePath: 'attachments/shot.png', fileName: 'shot.png', fileType: 'image' }],
+  }) })
+})
+
 it.each([
   { targetId: 'target-b', sessionId: 's1', messageId: 'first-1', text: '其他目标' },
   { text: '未绑定的旧输入' },
@@ -152,6 +213,17 @@ it('首条消息回执丢失后重开保留草稿，手动重试使用原 ID', a
   await act(async () => { await expect(second.result.current.send('首页消息')).rejects.toThrow('回执丢失') })
   const requests = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit').map(([, args]) => args.request)
   expect(requests[0]).toEqual(requests[1])
+})
+
+it.each(['下一次正文', ''])('首发交接保留上传期间的新草稿 %j，发送回执不清空它', async content => {
+  localStorage.setItem('bibit:session-draft:["target-a","s1"]', JSON.stringify({ content, draftToken: 'next-draft' }))
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'first-1', text: '本次正文', preserveDraft: true }))
+  renderHook(() => useSessionConversation('s1', true))
+  await waitFor(() => expect(h.invoke.mock.calls.some(([name]) => name === 'runtime_session_submit')).toBe(true))
+  await act(async () => {})
+  expect(usePrompt.getState()).toMatchObject({ prompt: content, draftToken: 'next-draft' })
+  expect(JSON.parse(localStorage.getItem('bibit:session-draft:["target-a","s1"]')!)).toEqual({ content, draftToken: 'next-draft' })
+  expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request.content).toBe('本次正文')
 })
 
 it('首条消息已有持久化事件时只清暂存，不再次发送', async () => {
@@ -188,13 +260,36 @@ it('未知回执原样重试复用 message ID，成功后同内容可作为新�
   h.feed = { ...h.feed!, runtimeEpoch: 'e2' }
   rerender()
   await act(async () => {})
-  await act(async () => { expect(await result.current.send('测试', undefined, [], ['skill-2'])).toEqual({ skillIds: ['skill-1'] }) })
+  await act(async () => { expect(await result.current.send('测试', undefined, [], ['skill-2'])).toEqual({ skillIds: ['skill-1'], attachmentFilePaths: [] }) })
   const submitted = () => h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit').map(([, args]) => args.request)
   expect(submitted()[0]).toEqual(submitted()[1])
   expect(submitted()[0]).toMatchObject({ targetId: 'target-a', sessionId: 's1', content: '测试', skillIds: ['skill-1'] })
   await act(async () => { await result.current.send('测试', undefined, [], ['skill-2']) })
   expect(submitted()[2].skillIds).toEqual(['skill-2'])
   expect(submitted()[2].messageId).not.toBe(submitted()[0].messageId)
+})
+
+it('仅确定未提交的发送错误标记 submissionDefinite', async () => {
+  const run = async (mode: 'definite' | 'unknown') => {
+    h.invoke.mockReset()
+    h.invoke.mockImplementation(async (name: string) => {
+      if (name === 'runtime_controller_acquire') return { accepted: true, duplicate: false }
+      if (name === 'runtime_session_pending' || name === 'runtime_sessions_list') return []
+      if (name === 'runtime_session_submit') {
+        if (mode === 'unknown') throw new Error('回执丢失')
+        return { accepted: false, status: 'rejected' }
+      }
+      return { accepted: true, status: 'claimed' }
+    })
+    const view = renderHook(() => useSessionConversation('s1', true))
+    await act(async () => {})
+    let cause: Record<string, unknown> | undefined
+    await act(async () => { await view.result.current.send('测试').catch(error => { cause = error as Record<string, unknown> }) })
+    view.unmount()
+    return cause
+  }
+  expect((await run('definite'))?.submissionDefinite).toBe(true)
+  expect((await run('unknown'))?.submissionDefinite).toBeUndefined()
 })
 
 it('附件引用随未知回执持久化，重试沿用原引用和 message ID', async () => {
@@ -208,7 +303,7 @@ it('附件引用随未知回执持久化，重试沿用原引用和 message ID',
   const view = renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
   await act(async () => {
-    await expect(view.result.current.send('读取附件', undefined, [{ resourceId: 'resource-1' }])).rejects.toThrow('回执丢失')
+    await expect(view.result.current.send('读取附件', undefined, [{ filePath: 'attachments/a.txt' }])).rejects.toThrow('回执丢失')
   })
   await act(async () => { await view.result.current.send('读取附件') })
   const requests = h.invoke.mock.calls
@@ -218,11 +313,11 @@ it('附件引用随未知回执持久化，重试沿用原引用和 message ID',
   expect(requests[1]).toEqual(requests[0])
   expect(requests[0]).toMatchObject({
     messageId: expect.any(String),
-    attachments: [{ resourceId: 'resource-1' }],
+    attachments: [{ filePath: 'attachments/a.txt' }],
   })
 })
 
-it('提交前按 resource ID 去重附件引用', async () => {
+it('提交前按 workspace 路径去重附件引用', async () => {
   h.invoke.mockImplementation(async (name: string) => {
     if (name === 'runtime_controller_acquire') return { accepted: true, duplicate: false }
     if (name === 'runtime_session_pending' || name === 'runtime_sessions_list') return []
@@ -232,13 +327,13 @@ it('提交前按 resource ID 去重附件引用', async () => {
   await act(async () => {})
   await act(async () => {
     await view.result.current.send('读取附件', undefined, [
-      { resourceId: 'resource-1' },
-      { resourceId: 'resource-1' },
+      { filePath: 'attachments/a.txt' },
+      { filePath: 'attachments/a.txt' },
     ])
   })
 
   const request = h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')?.[1].request
-  expect(request.attachments).toEqual([{ resourceId: 'resource-1' }])
+  expect(request.attachments).toEqual([{ filePath: 'attachments/a.txt' }])
 })
 
 it('从 Session 投影正文并按当前 Run 取消，不调用旧 Run 发送接口', async () => {
@@ -350,7 +445,7 @@ it('历史命令未知回执重开后复用操作 ID，原事件确认后清理'
   h.feed = { ...h.feed!, lastSeq: 99, events: [
     { seq: 0, time: 0, type: 'user/message', run_id: 'r', data: { message_id: 'u', content: '原问题' } },
     { seq: 2, time: 2, type: 'run/completed', run_id: 'r', data: { content: '回答' } }] }
-  h.invoke.mockImplementation(async (name: string, args: any) => {
+  h.invoke.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
     if (name === 'runtime_controller_acquire') return { accepted: true, duplicate: false }
     if (name === 'runtime_session_pending' || name === 'runtime_sessions_list') return []
     if (name === 'runtime_session_history') throw new Error('连接中断')
@@ -399,7 +494,7 @@ it('版本切换提交相邻版本 ID，越界不提交', async () => {
   h.feed = { ...h.feed!, events: [
     { seq: 0, time: 0, type: 'user/message', data: { message_id: 'u', content: '原问题' } },
     { seq: 1, time: 1, type: 'conversation/changed', data: { operation_id: 'edit', action: 'edit', message_id: 'u', content: '修订' } }] }
-  h.invoke.mockImplementation(async (name: string, args: any) => {
+  h.invoke.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
     if (name === 'runtime_controller_acquire') return { accepted: true, duplicate: false }
     if (name === 'runtime_session_pending' || name === 'runtime_sessions_list') return []
     if (name === 'runtime_session_history') return { accepted: true, operationId: args.request.operationId }
@@ -412,7 +507,7 @@ it('版本切换提交相邻版本 ID，越界不提交', async () => {
   expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_session_history')![1].request).toMatchObject({ action: 'switch_version', messageId: 'u' })
 })
 
-it('知识库首页首发经过检索，保留输入ID、回放原问题与引用', async () => {
+it('旧首页知识标记被忽略，保留输入ID并原样提交正文', async () => {
   const fallback = h.invoke.getMockImplementation()!
   h.invoke.mockImplementation(async (name, args) => {
     if (name === 'knowledge_retrieve') return { status: 'succeeded', data: { code: 0, data: { chunks: [{ id: 'c1', content: '测试参考内容', document_id: 'd1', document_keyword: '手册' }] } } }
@@ -423,16 +518,317 @@ it('知识库首页首发经过检索，保留输入ID、回放原问题与引�
   await act(async () => {})
   const request = h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request
   expect(request.messageId).toBe('kb-first')
-  expect(request.content).toContain('测试参考内容')
+  expect(request.content).toBe('问题')
+  expect(h.invoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
   h.feed!.events = [{ seq: 1, time: 1, type: 'user/message', data: { message_id: request.messageId, content: request.content } }]
   view.unmount()
   const restored = renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
   expect(restored.result.current.messages[0].parts).toContainEqual({ type: 'text', text: '问题' })
-  expect(restored.result.current.messages[0].metadata).toMatchObject({ knowledgeContext: { status: 'succeeded' } })
+  expect(restored.result.current.messages[0].metadata).not.toHaveProperty('knowledgeContext')
 })
 
-it('知识库检索失败保留草稿且不产生待确认提交', async () => {
+it('截图首次发送收到接受回执后才删除本地截图，提交期间保留草稿', async () => {
+  const filePath = 'attachments/0123456789abcdef0123456789abcdef.png'
+  const key = JSON.stringify(['target-a', 's1'])
+  useChatAttachments.getState().setAttachments(key, [{ id: 'shot-1', name: 'shot.png', type: 'image', screenshot: true,
+    path: '/run/shot.png', filePath, screenshotSessionId: 's1' }])
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'first-shot',
+    text: '查看截图', files: [{ filePath, fileName: 'shot.png', fileType: 'image' }] }))
+  const fallback = h.invoke.getMockImplementation()!
+  let accept!: (receipt: unknown) => void
+  h.invoke.mockImplementation(async (name, args) => name === 'runtime_session_submit'
+    ? new Promise(resolve => { accept = resolve }) : fallback(name, args))
+  renderHook(() => useSessionConversation('s1', true))
+  await waitFor(() => expect(accept).toBeDefined())
+  expect(useChatAttachments.getState().getAttachments(key)).toHaveLength(1)
+  expect(h.invoke.mock.calls.some(([name]) => name === 'screenshot_discard')).toBe(false)
+  await act(async () => accept({ accepted: true, status: 'claimed' }))
+  await waitFor(() => expect(h.invoke).toHaveBeenCalledWith('screenshot_discard', { paths: ['/run/shot.png'] }))
+  expect(useChatAttachments.getState().getAttachments(key)).toEqual([])
+  expect(sessionStorage.getItem('initial-message-s1')).toBeNull()
+})
+
+it('首发截图 unknown 保留原批次锁定与重试正文，不消费后来新增的图', async () => {
+  const key = JSON.stringify(['target-a', 's1'])
+  const filePath = 'attachments/initial.png'
+  useChatAttachments.getState().setAttachments(key, [{ id: 'initial', name: 'initial.png', type: 'image', screenshot: true,
+    path: '/run/initial.png', filePath, screenshotSessionId: 's1', submitted: true }])
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'initial-message',
+    text: '原正文', files: [{ filePath, fileName: 'initial.png', fileType: 'image' }] }))
+  const fallback = h.invoke.getMockImplementation()!
+  let submissions = 0
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'runtime_session_submit' && ++submissions === 1) throw new Error('回执未知')
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await waitFor(() => expect(view.result.current.pending[0]?.status).toBe('unknown'))
+  expect(useChatAttachments.getState().getAttachments(key)[0]).toMatchObject({
+    submitted: false, screenshotPendingMessageId: 'initial-message', unknownRetryContent: '原正文',
+  })
+  useChatAttachments.getState().setAttachments(key, current => [...current,
+    { id: 'new', name: 'new.png', type: 'image', screenshot: true, path: '/run/new.png', filePath: 'attachments/new.png' }])
+  await act(async () => { await view.result.current.send('原正文', undefined, [{ filePath: 'attachments/new.png' }]) })
+  const requests = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit').map(([, args]) => args.request)
+  expect(requests[1]).toEqual(requests[0])
+  await waitFor(() => expect(useChatAttachments.getState().getAttachments(key).map(item => item.id)).toEqual(['new']))
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'screenshot_discard').map(([, args]) => args.paths)).toEqual([['/run/initial.png']])
+})
+
+it('首发明确拒绝后恢复原图编辑和发送，重开不自动重放被拒绝的首发', async () => {
+  const key = JSON.stringify(['target-a', 's1'])
+  const filePath = 'attachments/initial.png'
+  useChatAttachments.getState().setAttachments(key, [{ id: 'initial', name: 'initial.png', type: 'image', screenshot: true,
+    path: '/run/initial.png', filePath, screenshotSessionId: 's1', submitted: true }])
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'initial-message',
+    text: '原正文', files: [{ filePath }] }))
+  const fallback = h.invoke.getMockImplementation()!
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'runtime_session_submit') throw { code: 'input_rejected', message: '明确拒绝' }
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await waitFor(() => expect(view.result.current.pending[0]?.status).toBe('failed'))
+  expect(useChatAttachments.getState().getAttachments(key)[0]).toMatchObject({ submitted: false })
+  expect(useChatAttachments.getState().getAttachments(key)[0].unknownRetryContent).toBeUndefined()
+  expect(sessionStorage.getItem('initial-message-s1')).toBeNull()
+  view.unmount()
+  const reopened = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')).toHaveLength(1)
+  h.invoke.mockImplementation(fallback)
+  const editable = useChatAttachments.getState().getAttachments(key).filter(item => !item.submitted)
+  await act(async () => reopened.result.current.send('修改后的正文', undefined, editable.map(item => ({ filePath: item.filePath! }))))
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')[1][1].request).toMatchObject({
+    content: '修改后的正文', attachments: [{ filePath }],
+  })
+})
+
+it.each([
+  ['agent_model_required', 'agentModelRequiredHint'],
+  ['global_model_required', 'sessionGlobalModelRequired'],
+])('首条消息提交后收到 %s，保留原草稿并可在同一会话重试', async (backendCode, hint) => {
+  const key = JSON.stringify(['target-a', 's1'])
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'initial-message', text: '原始问题' }))
+  const fallback = h.invoke.getMockImplementation()!
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'runtime_session_submit') throw { code: 'session_conflict', details: { httpStatus: 409, backendCode } }
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await waitFor(() => expect(view.result.current.error).toBe(i18n.t(`chat:${hint}`)))
+  expect(view.result.current.pending).toEqual([])
+  expect(usePrompt.getState().prompt).toBe('原始问题')
+  expect(JSON.parse(localStorage.getItem(`bibit:session-draft:${key}`)!).content).toBe('原始问题')
+  expect(sessionStorage.getItem('initial-message-s1')).toBeNull()
+  expect(localStorage.getItem(`bibit:session-input:${key}`)).toBeNull()
+  view.unmount()
+  const reopened = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  expect(usePrompt.getState().prompt).toBe('原始问题')
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')).toHaveLength(1)
+  h.invoke.mockImplementation(fallback)
+  await act(async () => { await reopened.result.current.send('原始问题') })
+  const requests = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit').map(([, args]) => args.request)
+  expect(requests).toHaveLength(2)
+  for (const request of requests) expect(request).toMatchObject({ targetId: 'target-a', sessionId: 's1', content: '原始问题' })
+  expect(usePrompt.getState().prompt).toBe('')
+})
+
+it.each([false, true])('会话页把拒绝绑定原消息并保留原 ID（有新草稿=%s）', async edited => {
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  const fallback = h.invoke.getMockImplementation()!
+  let reject!: (error: unknown) => void
+  h.invoke.mockImplementation(async (name, args) => name === 'runtime_session_submit'
+    ? new Promise((_, fail) => { reject = fail }) : fallback(name, args))
+  let outcome!: Promise<unknown>
+  act(() => { outcome = view.result.current.send('原稿').catch(() => undefined) })
+  await waitFor(() => expect(reject).toBeTypeOf('function'))
+  if (edited) act(() => usePrompt.getState().setPrompt('下条消息的草稿'))
+  await act(async () => {
+    reject({ code: 'session_conflict', details: { httpStatus: 409, backendCode: 'global_model_required' } })
+    await outcome
+  })
+  expect(usePrompt.getState().prompt).toBe(edited ? '下条消息的草稿' : '')
+  expect(view.result.current.pending).toHaveLength(1)
+  expect(view.result.current.status).toBe('ready')
+  const failed = view.result.current.pending[0]
+  expect(failed).toMatchObject({ content: '原稿', status: 'failed', failure: { fallback: 'chat:sessionGlobalModelRequired' } })
+  h.invoke.mockImplementation(fallback)
+  await act(async () => { await view.result.current.send('原稿', failed) })
+  const requests = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit').map(([, args]) => args.request)
+  expect(requests).toHaveLength(2)
+  expect(requests[1]).toEqual(requests[0])
+  expect(view.result.current.pending).toHaveLength(1)
+  expect(usePrompt.getState().prompt).toBe(edited ? '下条消息的草稿' : '')
+})
+
+it('首页首发确定未发送时解锁原图并清除未知重试缓存', async () => {
+  const key = JSON.stringify(['target-a', 's1'])
+  const filePath = 'attachments/initial.png'
+  useChatAttachments.getState().setAttachments(key, [{ id: 'initial', name: 'initial.png', type: 'image', screenshot: true,
+    path: '/run/initial.png', filePath, submitted: true }])
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'initial-not-sent',
+    text: '原正文', files: [{ filePath }] }))
+  const fallback = h.invoke.getMockImplementation()!
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'runtime_session_submit') throw { details: { submissionState: 'not_sent' }, message: '尚未发送' }
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await waitFor(() => expect(view.result.current.pending[0]?.status).toBe('failed'))
+  expect(useChatAttachments.getState().getAttachments(key)[0]).toMatchObject({ submitted: false })
+  expect(useChatAttachments.getState().getAttachments(key)[0].screenshotPendingMessageId).toBeUndefined()
+  expect(useChatAttachments.getState().getAttachments(key)[0].unknownRetryContent).toBeUndefined()
+  expect(sessionStorage.getItem('initial-message-s1')).toBeNull()
+  expect(localStorage.getItem(`bibit:session-input:${key}`)).toBeNull()
+})
+
+it.each(['unmount', 'epoch'] as const)('首发明确拒绝在 %s 后到达仍解锁原会话截图，不影响新目标', async transition => {
+  const key = JSON.stringify(['target-a', 's1'])
+  const otherKey = JSON.stringify(['target-b', 's1'])
+  const filePath = 'attachments/initial.png'
+  useChatAttachments.getState().setAttachments(key, [{ id: 'initial', name: 'initial.png', type: 'image', screenshot: true,
+    path: '/run/initial.png', filePath, submitted: true, screenshotPendingMessageId: 'initial-message' }])
+  const other = { id: 'other', name: 'other.png', type: 'image' as const, screenshot: true, path: '/run/other.png' }
+  useChatAttachments.getState().setAttachments(otherKey, [other])
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'initial-message',
+    text: '原正文', files: [{ filePath }] }))
+  const fallback = h.invoke.getMockImplementation()!
+  let reject!: (cause: unknown) => void
+  h.invoke.mockImplementation(async (name, args) => name === 'runtime_session_submit'
+    ? new Promise((_resolve, fail) => { reject = fail }) : fallback(name, args))
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await waitFor(() => expect(reject).toBeDefined())
+  await act(async () => {
+    if (transition === 'unmount') view.unmount()
+    else { h.epoch = 'e2'; view.rerender() }
+  })
+  await act(async () => reject({ code: 'input_rejected', message: '明确拒绝' }))
+  expect(useChatAttachments.getState().getAttachments(key)[0]).toMatchObject({ submitted: false })
+  expect(useChatAttachments.getState().getAttachments(key)[0].screenshotPendingMessageId).toBeUndefined()
+  expect(useChatAttachments.getState().getAttachments(key)[0].unknownRetryContent).toBeUndefined()
+  expect(sessionStorage.getItem('initial-message-s1')).toBeNull()
+  expect(localStorage.getItem(`bibit:session-input:${key}`)).toBeNull()
+  expect(useChatAttachments.getState().getAttachments(otherKey)).toEqual([other])
+  expect(h.invoke.mock.calls.some(([name]) => name === 'screenshot_discard')).toBe(false)
+})
+
+it('已有会话失败消息原样重试接受后只清理一次截图，删除失败保留可清理草稿', async () => {
+  const key = JSON.stringify(['target-a', 's1'])
+  const filePath = 'attachments/retry-shot.png'
+  useChatAttachments.getState().setAttachments(key, [{ id: 'shot-retry', name: 'retry.png', type: 'image', screenshot: true,
+    path: '/run/retry.png', filePath, screenshotSessionId: 's1' }])
+  const fallback = h.invoke.getMockImplementation()!
+  let accepting = false
+  h.invoke.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
+    if (name === 'runtime_session_submit' && !accepting) throw { code: 'input_rejected', message: '暂时失败' }
+    if (name === 'runtime_session_submit' && accepting) return { accepted: true, status: 'claimed' }
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  await act(async () => {
+    await expect(view.result.current.send('查看截图', undefined, [{ filePath }])).rejects.toThrow('暂时失败')
+  })
+  const failed = view.result.current.pending.find(input => input.status === 'failed')!
+  accepting = true
+  await act(async () => { await view.result.current.send(failed.content, failed) })
+  await waitFor(() => expect(h.invoke).toHaveBeenCalledWith('screenshot_discard', { paths: ['/run/retry.png'] }))
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'screenshot_discard')).toHaveLength(1)
+  expect(useChatAttachments.getState().getAttachments(key)).toEqual([])
+})
+
+it('已有会话失败消息原样重试本地删除失败时保留截图且不改判已接受消息', async () => {
+  const key = JSON.stringify(['target-a', 's1'])
+  const filePath = 'attachments/retry-shot.png'
+  useChatAttachments.getState().setAttachments(key, [{ id: 'shot-retry', name: 'retry.png', type: 'image', screenshot: true,
+    path: '/run/retry.png', filePath, screenshotSessionId: 's1' }])
+  const fallback = h.invoke.getMockImplementation()!
+  let accepting = false
+  h.invoke.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
+    if (name === 'runtime_session_submit' && !accepting) throw { code: 'input_rejected', message: '暂时失败' }
+    if (name === 'runtime_session_submit' && accepting) return { accepted: true, status: 'claimed' }
+    if (name === 'screenshot_discard') throw new Error('截图清理失败')
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  await act(async () => {
+    await expect(view.result.current.send('查看截图', undefined, [{ filePath }])).rejects.toThrow('暂时失败')
+  })
+  const failed = view.result.current.pending.find(input => input.status === 'failed')!
+  accepting = true
+  await act(async () => { await view.result.current.send(failed.content, failed) })
+  await waitFor(() => expect(h.toastError).toHaveBeenCalledWith("Couldn't remove the screenshot"))
+  expect(view.result.current.error).toBe('')
+  expect(useChatAttachments.getState().getAttachments(key)).toHaveLength(1)
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')).toHaveLength(2)
+})
+
+it('首次发送后逐张清理截图，单张删除失败只保留对应草稿', async () => {
+  const key = JSON.stringify(['target-a', 's1'])
+  const firstPath = 'attachments/first-shot.png'
+  const secondPath = 'attachments/second-shot.png'
+  useChatAttachments.getState().setAttachments(key, [
+    { id: 'shot-1', name: 'first.png', type: 'image', screenshot: true,
+      path: '/run/first.png', filePath: firstPath, screenshotSessionId: 's1' },
+    { id: 'shot-2', name: 'second.png', type: 'image', screenshot: true,
+      path: '/run/second.png', filePath: secondPath, screenshotSessionId: 's1' },
+  ])
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'first-shots',
+    text: '查看两张截图', files: [
+      { filePath: firstPath, fileName: 'first.png', fileType: 'image' },
+      { filePath: secondPath, fileName: 'second.png', fileType: 'image' },
+    ] }))
+  const fallback = h.invoke.getMockImplementation()!
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'screenshot_discard' && (args?.paths as string[]).includes('/run/second.png')) throw new Error('第二张清理失败')
+    return fallback(name, args)
+  })
+  renderHook(() => useSessionConversation('s1', true))
+  await waitFor(() => expect(h.toastError).toHaveBeenCalledTimes(1))
+  expect(h.toastError).toHaveBeenCalledWith("Couldn't remove the screenshot")
+  expect(useChatAttachments.getState().getAttachments(key)).toEqual([
+    expect.objectContaining({ id: 'shot-2', submitted: true }),
+  ])
+  const discards = h.invoke.mock.calls.filter(([name]) => name === 'screenshot_discard')
+  expect(discards).toHaveLength(2)
+  expect(discards.map(([, args]) => args.paths)).toEqual(expect.arrayContaining([['/run/first.png'], ['/run/second.png']]))
+})
+
+it('首发已接受但本地截图清理失败时提示错误并保留可删除的草稿，不误判发送失败', async () => {
+  const key = JSON.stringify(['target-a', 's1'])
+  const filePath = 'attachments/shot.png'
+  useChatAttachments.getState().setAttachments(key, [
+    { id: 'shot-1', name: 'shot.png', type: 'image', screenshot: true,
+      path: '/run/shot.png', filePath, screenshotSessionId: 's1' },
+    { id: 'doc-1', name: 'brief.txt', type: 'document', filePath: 'attachments/brief.txt' },
+  ])
+  sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'first-shot',
+    text: '查看截图', files: [
+      { filePath, fileName: 'shot.png', fileType: 'image' },
+      { filePath: 'attachments/brief.txt', fileName: 'brief.txt', fileType: 'file' },
+    ] }))
+  const fallback = h.invoke.getMockImplementation()!
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'screenshot_discard') throw new Error('截图清理失败')
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  expect(useChatAttachments.getState().getAttachments(key)).toEqual([
+    expect.objectContaining({ id: 'shot-1', submitted: true }),
+  ])
+  expect(h.toastError).toHaveBeenCalledWith("Couldn't remove the screenshot")
+  expect(view.result.current.error).toBe('')
+  expect(sessionStorage.getItem('initial-message-s1')).toBeNull()
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')).toHaveLength(1)
+})
+
+it('旧调用启用知识时服务离线也不阻断 Runtime 原文提交', async () => {
   const fallback = h.invoke.getMockImplementation()!
   h.invoke.mockImplementation(async (name, args) => {
     if (name === 'knowledge_retrieve') throw new Error('离线')
@@ -441,13 +837,13 @@ it('知识库检索失败保留草稿且不产生待确认提交', async () => {
   const view = renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
   usePrompt.setState({ prompt: '问题' })
-  await act(async () => { await expect(view.result.current.send('问题', undefined, [], [], true)).rejects.toThrow() })
-  expect(usePrompt.getState().prompt).toBe('问题')
-  expect(h.invoke.mock.calls.some(([name]) => name === 'runtime_session_submit')).toBe(false)
-  expect(view.result.current.pending).toHaveLength(0)
+  await act(async () => view.result.current.send('问题', undefined, [], [], true))
+  expect(usePrompt.getState().prompt).toBe('')
+  expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request.content).toBe('问题')
+  expect(h.invoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
 })
 
-it('知识库未知回执再次发送冻结正文与ID，保留附件技能', async () => {
+it('忽略旧知识标记，未知回执重试保持正文、ID、附件技能', async () => {
   const fallback = h.invoke.getMockImplementation()!
   let retrieved = 0
   let submissions = 0
@@ -458,33 +854,33 @@ it('知识库未知回执再次发送冻结正文与ID，保留附件技能', as
   })
   const view = renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
-  await act(async () => { await expect(view.result.current.send('问题', undefined, [{ resourceId: 'r1' }], ['skill-a'], true)).rejects.toThrow('回执丢失') })
+  await act(async () => { await expect(view.result.current.send('问题', undefined, [{ filePath: 'attachments/a.txt' }], ['skill-a'], true)).rejects.toThrow('回执丢失') })
   await act(async () => view.result.current.send('问题', undefined, [], [], true))
   const calls = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')
   expect(calls).toHaveLength(2)
   expect(calls[1][1].request).toEqual(calls[0][1].request)
-  expect(calls[1][1].request).toMatchObject({ attachments: [{ resourceId: 'r1' }], skillIds: ['skill-a'] })
-  expect(retrieved).toBe(1)
+  expect(calls[1][1].request).toMatchObject({ attachments: [{ filePath: 'attachments/a.txt' }], skillIds: ['skill-a'] })
+  expect(retrieved).toBe(0)
+  expect(calls[1][1].request.content).toBe('问题')
 })
 
-it.each(['stop', 'switch'] as const)('知识库等待期间%s，结果到达后不能发送', async action => {
+it.each(['stop', 'switch'] as const)('带旧知识标记等待控制权期间%s，回执到达后不能发送', async action => {
   const fallback = h.invoke.getMockImplementation()!
   let finish!: (value: unknown) => void
   h.invoke.mockImplementation(async (name, args) => {
-    if (name === 'knowledge_retrieve') return new Promise(resolve => { finish = resolve })
+    if (name === 'runtime_controller_acquire') return new Promise(resolve => { finish = resolve })
     return fallback(name, args)
   })
   const view = renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
   let request!: Promise<unknown>
   await act(async () => { request = view.result.current.send('问题', undefined, [], [], true).catch(error => error) })
-  expect(view.result.current.status).toBe('submitted')
-  expect(view.result.current.messages.at(-1)?.metadata).toMatchObject({ knowledgeRetrieving: true })
+  expect(view.result.current.messages.some(message => (message.metadata as any)?.knowledgeRetrieving)).toBe(false)
   await act(async () => {
     if (action === 'stop') await view.result.current.stop()
     else { h.epoch = 'e2'; view.rerender() }
   })
-  await act(async () => { finish({ status: 'succeeded', data: { code: 0, data: { chunks: [] } } }); await request })
+  await act(async () => { finish({ accepted: true, duplicate: false }); await request })
   expect(h.invoke.mock.calls.some(([name]) => name === 'runtime_session_submit')).toBe(false)
 })
 
@@ -503,22 +899,24 @@ it('知识库缓存不覆盖编辑后的正文，也不跨目标恢复引用', a
   expect(view.result.current.messages[0].metadata).not.toHaveProperty('knowledgeContext')
 })
 
-it('取消首页检索后重开只恢复草稿，不自动发送', async () => {
+it('取消旧首页知识标记的控制权等待后重开不自动发送', async () => {
   const fallback = h.invoke.getMockImplementation()!
+  let grant!: (value: unknown) => void
   h.invoke.mockImplementation(async (name, args) => {
-    if (name === 'knowledge_retrieve') return new Promise(() => {})
+    if (name === 'runtime_controller_acquire') return new Promise(resolve => { grant = resolve })
     return fallback(name, args)
   })
   sessionStorage.setItem('initial-message-s1', JSON.stringify({ targetId: 'target-a', sessionId: 's1', messageId: 'kb-first', text: '问题', enableKnowledge: true }))
   const view = renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
   await act(async () => view.result.current.stop())
+  await act(async () => { grant({ accepted: true, duplicate: false }) })
   expect(sessionStorage.getItem('initial-message-s1')).toBeNull()
   view.unmount()
   renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
   expect(usePrompt.getState().prompt).toBe('问题')
-  expect(h.invoke.mock.calls.filter(([name]) => name === 'knowledge_retrieve')).toHaveLength(1)
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'knowledge_retrieve')).toHaveLength(0)
   expect(h.invoke.mock.calls.some(([name]) => name === 'runtime_session_submit')).toBe(false)
 })
 
@@ -557,7 +955,83 @@ it('迟到的知识库输入事件确认后清理原草稿', async () => {
   expect(usePrompt.getState().prompt).toBe('')
 })
 
-it('未知输入的重试在控制权阶段失败，仍保留原身份和冻结资料', async () => {
+it.each(['回执先到', '输入事件先到'])('提交后切换会话，%s再返回仍保留会话归属', async order => {
+  const fallback = h.invoke.getMockImplementation()!
+  let resolveSubmit!: (receipt: unknown) => void
+  h.invoke.mockImplementation(async (name, args) => name === 'runtime_session_submit'
+    ? new Promise(resolve => { resolveSubmit = resolve }) : fallback(name, args))
+  const first = h.feed!
+  const second = { ...first, sessionId: 's2', events: [] }
+  const view = renderHook(({ id }) => useSessionConversation(id, true), { initialProps: { id: 's1' } })
+  await act(async () => {})
+  usePrompt.getState().setPrompt('K3 接口原文')
+  let sending!: Promise<unknown>
+  await act(async () => {
+    sending = view.result.current.send('K3 接口原文', undefined,
+      [{ filePath: 'attachments/manual.txt' }], ['skill-a'])
+  })
+  const input = h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request
+  h.feed = second
+  await act(async () => view.rerender({ id: 's2' }))
+  usePrompt.getState().setPrompt('第二会话新草稿')
+  const secondToken = usePrompt.getState().draftToken
+  expect(view.result.current.pending).toEqual([])
+  if (order === '回执先到') {
+    await act(async () => { resolveSubmit({ accepted: true, status: 'claimed' }); await sending })
+  }
+  expect(usePrompt.getState()).toMatchObject({ prompt: '第二会话新草稿', draftToken: secondToken })
+  h.feed = { ...first, lastSeq: 1, events: [{ seq: 1, time: 1, type: 'user/message',
+    data: { message_id: input.messageId, content: input.content, request: {
+      skill_ids: input.skillIds, attachments: input.attachments,
+    } } }] }
+  await act(async () => view.rerender({ id: 's1' }))
+  if (order === '输入事件先到') {
+    await act(async () => { resolveSubmit({ accepted: true, status: 'claimed' }); await sending })
+  }
+  expect(usePrompt.getState().prompt).toBe('')
+  expect(view.result.current.pending).toEqual([])
+  expect(view.result.current.messages.filter(message => message.role === 'user')).toHaveLength(1)
+  expect(view.result.current.messages[0].parts).toContainEqual({ type: 'text', text: 'K3 接口原文' })
+  expect(view.result.current.messages[0].metadata).toMatchObject({ citedSkillIds: ['skill-a'] })
+  expect(h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')).toHaveLength(1)
+  expect(input).toMatchObject({ sessionId: 's1', content: 'K3 接口原文',
+    skillIds: ['skill-a'], attachments: [{ filePath: 'attachments/manual.txt' }] })
+  expect(localStorage.getItem('bibit:session-input:["target-a","s1"]')).toBeNull()
+  h.feed = second
+  await act(async () => view.rerender({ id: 's2' }))
+  expect(usePrompt.getState()).toMatchObject({ prompt: '第二会话新草稿', draftToken: secondToken })
+  expect(view.result.current.pending).toEqual([])
+})
+
+it.each(['重新输入同文', '保留键盘草稿', '损坏缓存'])('跨会话迟到成功不清除%s', async scenario => {
+  const fallback = h.invoke.getMockImplementation()!
+  let resolveSubmit!: (receipt: unknown) => void
+  h.invoke.mockImplementation(async (name, args) => name === 'runtime_session_submit'
+    ? new Promise(resolve => { resolveSubmit = resolve }) : fallback(name, args))
+  const first = h.feed!
+  const view = renderHook(({ id }) => useSessionConversation(id, true), { initialProps: { id: 's1' } })
+  await act(async () => {})
+  usePrompt.getState().setPrompt('同文草稿')
+  let sending!: Promise<unknown>
+  await act(async () => {
+    sending = view.result.current.send('同文草稿', undefined, [], { preserveDraft: scenario === '保留键盘草稿' })
+  })
+  const key = 'bibit:session-draft:["target-a","s1"]'
+  const original = localStorage.getItem(key)!
+  h.feed = { ...first, sessionId: 's2', events: [] }
+  await act(async () => view.rerender({ id: 's2' }))
+  usePrompt.getState().setPrompt('第二会话草稿')
+  const cached = scenario === '重新输入同文'
+    ? JSON.stringify({ content: '同文草稿', draftToken: 'later-draft' })
+    : scenario === '损坏缓存' ? 'invalid-json' : original
+  localStorage.setItem(key, cached)
+  await act(async () => { resolveSubmit({ accepted: true, status: 'claimed' }); await sending })
+  expect(localStorage.getItem(key)).toBe(cached)
+  expect(usePrompt.getState().prompt).toBe('第二会话草稿')
+  expect(view.result.current.pending).toEqual([])
+})
+
+it('未知输入的重试在控制权阶段失败，仍保留原身份和正文', async () => {
   const fallback = h.invoke.getMockImplementation()!
   let retrievals = 0
   let acquire = 0
@@ -577,7 +1051,7 @@ it('未知输入的重试在控制权阶段失败，仍保留原身份和冻结�
   const sent = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')
   expect(sent).toHaveLength(2)
   expect(sent[0][1].request).toEqual(sent[1][1].request)
-  expect(retrievals).toBe(1)
+  expect(retrievals).toBe(0)
 })
 
 it('旧版本未知输入没有开关字段时也必须原样重试', async () => {
@@ -590,18 +1064,78 @@ it('旧版本未知输入没有开关字段时也必须原样重试', async () =
   expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request).toEqual(input)
 })
 
-it('知识库开关只随本次发送，检索结果随问题恢复且不污染下一条消息', async () => {
+it.each(['context', 'originalInput', 'question'] as const)('旧未知回执通过%s识别原问题，原样重试冻结请求', async source => {
+  const content = '  @someone 说明 K3 接口\n'
+  const prompt = `${content}\n历史检索片段：不应重新发送`
+  const input = { targetId: 'target-a', sessionId: 's1', messageId: 'old-input', content: prompt,
+    skillIds: ['skill-a'], attachments: [{ filePath: 'attachments/manual.txt' }, { filePath: 'attachments/manual.txt' }], enableKnowledge: true,
+    ...(source === 'context' ? {} : { [source]: content }) }
+  localStorage.setItem('bibit:session-input:["target-a","s1"]', JSON.stringify(input))
+  if (source === 'context') saveSessionKnowledge('target-a', 's1', input.messageId, {
+    version: 1, originalInput: content, question: content.trim(), prompt,
+    context: { type: 'knowledge_retrieval', status: 'succeeded', question: content.trim(), chunks: [], total: 0 },
+  })
+  const frozen = { targetId: input.targetId, sessionId: input.sessionId, messageId: input.messageId,
+    content: prompt, skillIds: input.skillIds, attachments: input.attachments }
   const fallback = h.invoke.getMockImplementation()!
-  h.invoke.mockImplementation(async (name, args) => name === 'knowledge_retrieve'
-    ? { status: 'succeeded', data: { code: 0, data: { chunks: [{ id: 'c', content: 'USB 接口', document_id: 'd', document_keyword: 'K3.md' }] } } }
-    : fallback(name, args))
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'runtime_session_submit') {
+      expect(args.request).toEqual(frozen)
+      return { accepted: true, status: 'claimed' }
+    }
+    return fallback(name, args)
+  })
   const view = renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
-  await act(async () => view.result.current.send('K3 接口', undefined, [], [], true))
-  const input = h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request
-  expect(input.content).toContain('USB 接口')
+  await act(async () => view.result.current.send(content, undefined, [], { enableKnowledge: true }))
+  expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request).toEqual(frozen)
+  expect(h.invoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
+})
+
+it('提交开始后换 epoch 再失败，保留未知回执并原样重试', async () => {
+  const fallback = h.invoke.getMockImplementation()!
+  let rejectSubmit!: (reason: unknown) => void
+  let attempts = 0
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'runtime_session_submit' && ++attempts === 1) {
+      return new Promise((_resolve, reject) => { rejectSubmit = reject })
+    }
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  let sending!: Promise<unknown>
+  await act(async () => {
+    sending = view.result.current.send('K3 接口', undefined,
+      [{ filePath: 'attachments/manual.txt' }], ['skill-a']).catch(() => undefined)
+  })
+  const original = h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request
+  expect(view.result.current.pending[0].status).toBe('sending')
+  h.epoch = 'e2'
+  view.rerender()
+  await act(async () => {})
+  await act(async () => { rejectSubmit(new Error('receipt lost')); await sending })
+  expect(view.result.current.pending[0]).toMatchObject({ ...original, status: 'unknown' })
+  expect(view.result.current.error).toBe('')
+  const retry = view.result.current.pending[0]
+  await act(async () => { await view.result.current.send(retry.content, retry) })
+  const requests = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')
+  expect(requests).toHaveLength(2)
+  expect(requests[1][1].request).toEqual(original)
+  expect(view.result.current.pending[0].status).toBe('claimed')
+})
+
+it('旧知识上下文随历史消息恢复，历史展示不触发检索', async () => {
+  const prompt = 'K3 接口\n历史参考内容'
+  saveSessionKnowledge('target-a', 's1', 'old-kb', {
+    version: 1, originalInput: 'K3 接口', question: 'K3 接口', prompt,
+    context: { type: 'knowledge_retrieval', status: 'succeeded', question: 'K3 接口', total: 1,
+      chunks: [{ id: 'c', content: 'USB 接口', documentId: 'd', documentName: 'K3.md', similarity: 1 }] },
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
   h.feed!.events = [
-    { seq: 1, time: 1, type: 'user/message', run_id: 'r', data: { message_id: input.messageId, content: input.content } },
+    { seq: 1, time: 1, type: 'user/message', run_id: 'r', data: { message_id: 'old-kb', content: prompt } },
     { seq: 2, time: 2, type: 'llm/response', run_id: 'r', data: { content: '接口回答' } },
   ]
   await act(async () => view.rerender())
@@ -609,12 +1143,13 @@ it('知识库开关只随本次发送，检索结果随问题恢复且不污染�
   view.unmount()
   const restored = renderHook(() => useSessionConversation('s1', true))
   expect((restored.result.current.messages[0].metadata as any).knowledgeContext.chunks[0].content).toBe('USB 接口')
+  expect(restored.result.current.messages[0].parts).toContainEqual({ type: 'text', text: 'K3 接口' })
+  expect(h.invoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
 })
 
 it('技能引用取自 Runtime 回执，重挂载后仍随消息显示', async () => {
   h.feed!.events = [
-    { seq: 1, time: 1, type: 'agent/inbox/spliced', run_id: null, data: { message: { message_id: 'm1', content: '审查这段代码', skill_ids: ['bianbu.audit/audit-guide'] } } },
-    { seq: 2, time: 2, type: 'user/message', run_id: 'r1', data: { message_id: 'm1', content: '审查这段代码' } },
+    { seq: 2, time: 2, type: 'user/message', run_id: 'r1', data: { message_id: 'm1', content: '审查这段代码', request: { skill_ids: ['bianbu.audit/audit-guide'] } } },
     { seq: 3, time: 3, type: 'llm/response', run_id: 'r1', data: { content: '结论' } },
   ]
   const view = renderHook(() => useSessionConversation('s1', true))
@@ -629,17 +1164,17 @@ it('技能引用取自 Runtime 回执，重挂载后仍随消息显示', async (
   await act(async () => {})
 })
 
-it('无匹配不会提交，保留草稿供用户重试', async () => {
+it('GUI 不先判定知识未命中，原始问题交给 Runtime 决策', async () => {
   const fallback = h.invoke.getMockImplementation()!
   h.invoke.mockImplementation(async (name, args) => name === 'knowledge_retrieve'
     ? { status: 'succeeded', data: { code: 0, data: { chunks: [] } } } : fallback(name, args))
   const view = renderHook(() => useSessionConversation('s1', true))
   await act(async () => {})
   usePrompt.setState({ prompt: '问题' })
-  await act(async () => { await expect(view.result.current.send('问题', undefined, [], [], true)).rejects.toThrow('No related material found in the knowledge base') })
-  expect(h.invoke.mock.calls.some(([name]) => name === 'runtime_session_submit')).toBe(false)
-  expect(usePrompt.getState().prompt).toBe('问题')
-  expect(view.result.current.error).toContain('No related material found in the knowledge base')
+  await act(async () => view.result.current.send('问题', undefined, [], [], true))
+  expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request.content).toBe('问题')
+  expect(h.invoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
+  expect(view.result.current.error).toBe('')
 })
 
 it('旧回执到达时不清除用户重新输入的同文草稿', async () => {
@@ -750,11 +1285,11 @@ it('重连保留旧快照时，退役 epoch 的审批不得按当前 epoch 重�
   expect(h.observe.mock.calls.map(([data]) => data.runtimeEpoch)).toEqual(['e1'])
   expect(view.result.current.projection.messages.map(message => message.content)).toContain('重启前的正文')
 })
-it('会话流重订阅不应取消在途的知识库检索', async () => {
+it('会话流重订阅不取消带旧知识标记的在途提交', async () => {
   const fallback = h.invoke.getMockImplementation()!
   let finishRetrieval!: (value: unknown) => void
   h.invoke.mockImplementation(async (name, args) => {
-    if (name === 'knowledge_retrieve') return new Promise(resolve => { finishRetrieval = resolve })
+    if (name === 'runtime_controller_acquire') return new Promise(resolve => { finishRetrieval = resolve })
     return fallback(name, args)
   })
   const ready = h.feed!
@@ -763,9 +1298,9 @@ it('会话流重订阅不应取消在途的知识库检索', async () => {
   usePrompt.setState({ prompt: 'K3 的 DDR 带宽怎么测？' })
   let sending!: Promise<unknown>
   await act(async () => { sending = view.result.current.send('K3 的 DDR 带宽怎么测？', undefined, [], [], true).catch(() => undefined) })
-  expect(view.result.current.messages.at(-1)).toMatchObject({ role: 'user', metadata: { knowledgeRetrieving: true } })
+  expect(view.result.current.messages.some(message => (message.metadata as any)?.knowledgeRetrieving)).toBe(false)
 
-  // 检索未返回时会话流重订阅：useSessionFeed 每次订阅都先 installFeed(undefined)。
+  // 控制权未返回时会话流重订阅：useSessionFeed 每次订阅都先 installFeed(undefined)。
   h.feed = undefined
   view.rerender()
   await act(async () => {})
@@ -774,7 +1309,7 @@ it('会话流重订阅不应取消在途的知识库检索', async () => {
   await act(async () => {})
 
   await act(async () => {
-    finishRetrieval({ status: 'succeeded', data: { code: 0, data: { chunks: [{ id: 'c1', content: '测试参考内容', document_id: 'd1', document_keyword: '手册' }] } } })
+    finishRetrieval({ accepted: true, duplicate: false })
     await sending
   })
 
@@ -784,14 +1319,15 @@ it('会话流重订阅不应取消在途的知识库检索', async () => {
     pending: view.result.current.pending.length,
     error: view.result.current.error,
     draftKept: usePrompt.getState().prompt,
-  }).toEqual({ submitted: expect.stringContaining('测试参考内容'), pending: 1, error: '', draftKept: '' })
+  }).toEqual({ submitted: 'K3 的 DDR 带宽怎么测？', pending: 1, error: '', draftKept: '' })
+  expect(h.invoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
 })
 
-it('换会话仍要取消在途的知识库检索', async () => {
+it('换会话取消带旧知识标记的控制权等待', async () => {
   const fallback = h.invoke.getMockImplementation()!
   let finishRetrieval!: (value: unknown) => void
   h.invoke.mockImplementation(async (name, args) => {
-    if (name === 'knowledge_retrieve') return new Promise(resolve => { finishRetrieval = resolve })
+    if (name === 'runtime_controller_acquire') return new Promise(resolve => { finishRetrieval = resolve })
     return fallback(name, args)
   })
   const view = renderHook((id: string) => useSessionConversation(id, true), { initialProps: 's1' })
@@ -801,17 +1337,17 @@ it('换会话仍要取消在途的知识库检索', async () => {
   view.rerender('s2')
   await act(async () => {})
   await act(async () => {
-    finishRetrieval({ status: 'succeeded', data: { code: 0, data: { chunks: [{ id: 'c1', content: '测试参考内容', document_id: 'd1', document_keyword: '手册' }] } } })
+    finishRetrieval({ accepted: true, duplicate: false })
     await sending
   })
   expect(h.invoke.mock.calls.some(([name]) => name === 'runtime_session_submit')).toBe(false)
 })
 
-it('检索结果到达时身份已漂移，发送照常提交而不是被丢掉', async () => {
+it('控制权到达时订阅身份漂移仍按原会话提交原文', async () => {
   const fallback = h.invoke.getMockImplementation()!
   let finishRetrieval!: (value: unknown) => void
   h.invoke.mockImplementation(async (name, args) => {
-    if (name === 'knowledge_retrieve') return new Promise(resolve => { finishRetrieval = resolve })
+    if (name === 'runtime_controller_acquire') return new Promise(resolve => { finishRetrieval = resolve })
     return fallback(name, args)
   })
   const view = renderHook(() => useSessionConversation('s1', true))
@@ -819,27 +1355,27 @@ it('检索结果到达时身份已漂移，发送照常提交而不是被丢掉'
   let sending!: Promise<unknown>
   await act(async () => { sending = view.result.current.send('K3 的 DDR 带宽怎么测？', undefined, [], [], true).catch(() => undefined) })
 
-  // 检索未返回时会话流归零（重订阅、能力位抖动都会这样）：身份只是订阅态的派生量，
+  // 控制权未返回时会话流归零（重订阅、能力位抖动都会这样）：身份只是订阅态的派生量，
   // 结果到达后仍要按原计划提交，否则用户看到的就是“消息没发出去”的空会话。
   h.feed = undefined
   view.rerender()
   await act(async () => {})
   await act(async () => {
-    finishRetrieval({ status: 'succeeded', data: { code: 0, data: { chunks: [{ id: 'c1', content: '测试参考内容', document_id: 'd1', document_keyword: '手册' }] } } })
+    finishRetrieval({ accepted: true, duplicate: false })
     await sending
   })
   const submit = h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')
   expect(submit?.[1].request).toMatchObject({ targetId: 'target-a', sessionId: 's1' })
-  expect(submit?.[1].request.content).toContain('测试参考内容')
+  expect(submit?.[1].request.content).toBe('K3 的 DDR 带宽怎么测？')
 })
 
-it('换 epoch（Runtime 重建）仍要取消在途检索，取消的输入留下可重试的终态', async () => {
+it('换 epoch 取消控制权等待，旧知识标记不影响原文重试', async () => {
   const fallback = h.invoke.getMockImplementation()!
   let finishRetrieval!: (value: unknown) => void
   let retrievals = 0
   h.invoke.mockImplementation(async (name, args) => {
-    if (name === 'knowledge_retrieve') {
-      if (++retrievals > 1) return { status: 'succeeded', data: { code: 0, data: { chunks: [{ id: 'c2', content: '重试参考内容', document_id: 'd1', document_keyword: '手册' }] } } }
+    if (name === 'runtime_controller_acquire') {
+      if (++retrievals > 1) return { accepted: true, duplicate: false }
       return new Promise(resolve => { finishRetrieval = resolve })
     }
     return fallback(name, args)
@@ -856,7 +1392,7 @@ it('换 epoch（Runtime 重建）仍要取消在途检索，取消的输入留�
   view.rerender()
   await act(async () => {})
   await act(async () => {
-    finishRetrieval({ status: 'succeeded', data: { code: 0, data: { chunks: [{ id: 'c1', content: '测试参考内容', document_id: 'd1', document_keyword: '手册' }] } } })
+    finishRetrieval({ accepted: true, duplicate: false })
     await sending
   })
   expect(h.invoke.mock.calls.some(([name]) => name === 'runtime_session_submit')).toBe(false)
@@ -875,10 +1411,11 @@ it('换 epoch（Runtime 重建）仍要取消在途检索，取消的输入留�
 
   expect(view.result.current.pending).toHaveLength(1)
   const retry = view.result.current.pending[0]
-  expect(retry).toMatchObject({ status: 'failed', content: 'K3 的 DDR 带宽怎么测？', enableKnowledge: true })
+  expect(retry).toMatchObject({ status: 'failed', content: 'K3 的 DDR 带宽怎么测？' })
 
   await act(async () => { await view.result.current.send(retry.content, retry).catch(() => undefined) })
-  expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')?.[1].request.content).toContain('重试参考内容')
+  expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')?.[1].request.content).toBe('K3 的 DDR 带宽怎么测？')
+  expect(h.invoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
 })
 
 // 增量路径要求前缀引用不变：这里刻意只重建尾部折叠组，与 mergeSessionFeed 的追加方式一致。
@@ -936,4 +1473,131 @@ it('父问题正文被修订后，未变化的助手消息也移除过期知识�
   const after = view.result.current.messages.at(-1)!
   expect(after).not.toBe(before)
   expect(after.metadata).not.toHaveProperty('knowledgeContext')
+})
+
+it('会话挂载先清理旧版文件总结缓存，同时保留普通草稿与标题', async () => {
+  const raw = 'BIBIT_FILE_SUMMARY_V1\n' +
+    JSON.stringify({ device_id: 'private-device', path: '/docs/report.txt', version: 'private-version' })
+  const currentInput = 'bibit:session-input:' + JSON.stringify(['target-a', 's1'])
+  const ordinaryInput = 'bibit:session-input:' + JSON.stringify(['target-a', 'other'])
+  localStorage.setItem(currentInput, JSON.stringify({
+    targetId: 'target-a', sessionId: 's1', messageId: 'm1', content: raw, skillIds: [], attachments: [],
+  }))
+  localStorage.setItem(sessionTitleKey('target-a', 's1'), JSON.stringify({ messageId: 'm1', content: raw, manual: true }))
+  localStorage.setItem(ordinaryInput, JSON.stringify({ content: '普通草稿' }))
+
+  renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+
+  expect(localStorage.getItem(currentInput)).toBeNull()
+  expect(JSON.parse(localStorage.getItem(sessionTitleKey('target-a', 's1'))!)).toEqual({
+    messageId: 'm1', content: i18n.t('chat:fileResults.summaryTitle'), manual: true,
+  })
+  expect(JSON.parse(localStorage.getItem(ordinaryInput)!)).toEqual({ content: '普通草稿' })
+  const dump = Array.from({ length: localStorage.length }, (_, index) => {
+    const key = localStorage.key(index)!
+    return `${key}\n${localStorage.getItem(key) ?? ''}`
+  }).join('\n')
+  for (const secret of ['BIBIT_FILE_SUMMARY_V1', 'private-device', '/docs/report.txt', 'private-version'])
+    expect(dump).not.toContain(secret)
+})
+
+it('文件总结 marker 使用原会话提交、保持草稿并能取消原 run', async () => {
+  const { submitFileSummary } = await import('@/lib/file-summary')
+  const view = renderHook(() => useSessionConversation('s1', true))
+  usePrompt.setState({ prompt: '保留草稿', draftToken: 'draft-file' })
+  await act(async () => {
+    await submitFileSummary({ targetId: 'target-a', sessionId: 's1', runtimeId: 'bianbu' },
+      { targetId: 'target-a', sessionId: 's1', runtimeId: 'bianbu' },
+      { device_id: 'd1', path: '/docs/a.txt', version: 'v1' }, view.result.current.send)
+  })
+  const request = h.invoke.mock.calls.find(([name]) => name === 'runtime_session_submit')![1].request
+  expect(request).toEqual({ targetId: 'target-a', sessionId: 's1', messageId: expect.any(String),
+    content: 'BIBIT_FILE_SUMMARY_V1\n{"device_id":"d1","path":"/docs/a.txt","version":"v1"}', skillIds: [], attachments: [], requestKind: 'file_summary' })
+  expect(usePrompt.getState().prompt).toBe('保留草稿')
+  h.feed = { ...h.feed!, events: [{ seq: 1, time: 1, type: 'assistant/text.delta', run_id: 'file-run', data: { text: '正在总结' } }] }
+  view.rerender()
+  await act(async () => view.result.current.stop())
+  expect(h.invoke).toHaveBeenCalledWith('runtime_session_cancel', { sessionId: 's1', runId: 'file-run', expectedTargetId: 'target-a' })
+})
+
+
+it('总结展示不改变发送中持久化、失败重试和重开历史的原协议', async () => {
+  const { submitFileSummary, fileSummaryDisplayText } = await import('@/lib/file-summary')
+  const raw = 'BIBIT_FILE_SUMMARY_V1\n{"device_id":"private-device","path":"/docs/report.txt","version":"private-version"}'
+  let rejectSubmit!: (cause: unknown) => void
+  let retrying = false
+  h.invoke.mockImplementation(async (name: string) => {
+    if (name === 'runtime_controller_acquire') return { accepted: true, duplicate: false }
+    if (name === 'runtime_session_pending' || name === 'runtime_sessions_list') return []
+    if (name === 'runtime_session_submit' && !retrying) return new Promise((_, reject) => { rejectSubmit = reject })
+    return { accepted: true, status: 'claimed' }
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  let sending!: Promise<unknown>
+  await act(async () => {
+    sending = submitFileSummary({ targetId: 'target-a', sessionId: 's1', runtimeId: 'bianbu' },
+      { targetId: 'target-a', sessionId: 's1', runtimeId: 'bianbu' },
+      { device_id: 'private-device', path: '/docs/report.txt', version: 'private-version' }, view.result.current.send).catch(() => undefined)
+  })
+  const pending = view.result.current.pending[0]
+  expect(pending).toMatchObject({ status: 'sending', content: raw, requestKind: 'file_summary' })
+  expect(pending).not.toHaveProperty('enableKnowledge')
+  const cached = () => Array.from({ length: localStorage.length }, (_, index) => {
+    const key = localStorage.key(index)!
+    return `${key}\n${localStorage.getItem(key) ?? ''}`
+  }).join('\n')
+  for (const secret of ['BIBIT_FILE_SUMMARY_V1', 'private-device', '/docs/report.txt', 'private-version']) {
+    expect(cached()).not.toContain(secret)
+  }
+  expect(localStorage.getItem('bibit:session-input:' + JSON.stringify(['target-a', 's1']))).toBeNull()
+  expect(JSON.parse(localStorage.getItem(sessionTitleKey('target-a', 's1'))!).content).toBe(i18n.t('chat:fileResults.summaryTitle'))
+  expect(fileSummaryDisplayText(pending.content)).not.toContain('BIBIT_FILE_SUMMARY_V1')
+  await act(async () => { rejectSubmit({ code: 'input_rejected', message: '暂未接受' }); await sending })
+  const retry = view.result.current.pending[0]
+  expect(retry).toMatchObject({ status: 'failed', content: raw })
+  expect(fileSummaryDisplayText(retry.content)).not.toContain('private-device')
+  retrying = true
+  await act(async () => { await view.result.current.send(retry.content, retry) })
+  const submits = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')
+  expect(submits).toHaveLength(2)
+  expect(submits[1][1].request).toMatchObject({ messageId: pending.messageId, content: raw, requestKind: 'file_summary' })
+  h.feed = { ...h.feed!, events: [{ seq: 1, time: 1, type: 'user/message', data: { message_id: pending.messageId, content: raw } }] }
+  view.rerender()
+  await act(async () => {})
+  const title = h.invoke.mock.calls.find(([name]) => name === 'runtime_session_generate_title')
+  expect(title?.[1].content).toBe(i18n.t('chat:fileResults.summaryTitle'))
+  for (const secret of ['BIBIT_FILE_SUMMARY_V1', 'private-device', '/docs/report.txt', 'private-version']) {
+    expect(cached()).not.toContain(secret)
+  }
+  view.unmount()
+  const reopened = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  expect(reopened.result.current.projection.inputs[pending.messageId].content).toBe(raw)
+  const text = (reopened.result.current.messages[0].parts[0] as { text: string }).text
+  expect(text).toBe(raw)
+  expect(fileSummaryDisplayText(text)).not.toContain('private-version')
+})
+
+it('真正未知回执重试遇not_sent时仍保留原消息和附件锁', async () => {
+  const fallback = h.invoke.getMockImplementation()!
+  let submissions = 0
+  h.invoke.mockImplementation(async (name, args) => {
+    if (name === 'runtime_session_submit') {
+      if (++submissions === 1) throw new Error('未知回执')
+      throw { details: { submissionState: 'not_sent' }, message: '本次重试未发送' }
+    }
+    return fallback(name, args)
+  })
+  const view = renderHook(() => useSessionConversation('s1', true))
+  await act(async () => {})
+  await act(async () => { await view.result.current.send('原文', undefined, [{ filePath: 'attachments/original.png' }]).catch(() => {}) })
+  const original = view.result.current.pending[0]
+  expect(original.status).toBe('unknown')
+  await act(async () => { await view.result.current.send(original.content, original).catch(() => {}) })
+  expect(view.result.current.pending[0]).toMatchObject({ ...original, status: 'unknown' })
+  const requests = h.invoke.mock.calls.filter(([name]) => name === 'runtime_session_submit')
+  expect(requests[1][1].request).toEqual(requests[0][1].request)
+  expect(localStorage.getItem('bibit:session-input:["target-a","s1"]')).not.toBeNull()
+  view.unmount()
 })

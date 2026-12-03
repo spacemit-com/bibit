@@ -1,4 +1,9 @@
 {
+  "featureInteractionSource": "来自 {{feature}}",
+  "featureInteractionLater": "稍后处理",
+  "featureInteractionOpening": "正在打开…",
+  "featureInteractionOpenFailed": "页面未能打开。请检查插件和服务状态后重试。",
+  "featureInteractionExpired": "这项提示已失效，当前配置可能已经改变。",
   "assistants": "助手",
   "hardware": "硬件",
   "mcp-servers": "MCP 服务",
@@ -46,7 +51,7 @@
   "privacy": "隐私",
   "keyboardShortcuts": "快捷键",
   "newChat": "新建聊天",
-  "newAgentChat": "新建智能体聊天",
+  "newAgentChat": "新建 Agent 聊天",
   "chats": "聊天",
   "favorites": "收藏",
   "recents": "最近",
@@ -56,6 +61,9 @@
   "deleteAll": "全部删除",
   "star": "收藏",
   "rename": "重命名",
+  "pin": "置顶",
+  "unpin": "取消置顶",
+  "pinned": "已置顶",
   "delete": "删除",
   "copied": "已复制！",
   "dataFolder": "数据文件夹",
@@ -168,7 +176,7 @@
   "apiKeyRequired": "需要 API 密钥",
   "enterTrustedHosts": "输入受信任的主机",
   "placeholder": {
-    "chatInput": "随便问我什么..."
+    "chatInput": "我可以帮你做些什么？"
   },
   "confirm": "确认",
   "continue": "继续",
@@ -410,8 +418,17 @@
   "attachmentsIngestion": {
     "description": "选择把这些文件直接放进对话，还是建立向量索引。",
     "embeddings": "使用向量索引",
+    "progress": "（第 {{index}} 个，共 {{total}} 个）",
     "inline": "注入对话",
     "title": "选择附件处理方式"
+  },
+  "attachmentErrors": {
+    "readFailed": "无法读取文件，请确认文件仍然存在且可访问后重试。",
+    "attachFailed": "无法添加所选文件，请重试。",
+    "removeFailed": "无法移除附件，请重试。",
+    "uploadFailed": "无法上传附件，请重试。",
+    "ingestImageFailed": "无法处理该图片，请重试。",
+    "ingestDocumentFailed": "无法处理该文件，请重试。"
   },
   "clearRecent": "清除",
   "dismiss": "忽略",
@@ -446,6 +463,7 @@
   "toNavigate": "导航",
   "toSelect": "选择",
   "web_search": "网络搜索",
+  "webSearchActive": "{{label}}（已启用）",
   "htmlArtifact": {
     "code": "代码",
     "preview": "预览",
@@ -560,6 +578,10 @@
   "generation": "生成",
   "reading": "读取",
   "tokens": "Token 数",
+  "tokensPerSecond": "{{value}} Token/秒",
+  "tokensInParens": "（{{count}} Token）",
+  "slots": "{{count}} 个槽位",
+  "listSeparator": "、",
   "importModel": {
     "multimodalSupport": "多模态支持",
     "draftModelSupport": "草稿模型支持",
@@ -649,6 +671,7 @@
   "unavailable": "不可用",
   "yes": "是",
   "no": "否",
+  "popupGeometrySaveFailed": "无法保存浮窗尺寸或位置",
   "statusPopup": {
     "handoffInputBusy": "正在交接输入，请稍后重试",
     "waitAttachments": "请等待附件处理完成后打开主窗口",
@@ -662,8 +685,6 @@
     "runtimeSwitched": "Runtime 已切换，无法继续上次对话",
     "continueLast": "继续上次",
     "selectSession": "选择会话",
-    "unpin": "取消置顶",
-    "pinWindow": "置顶窗口",
     "openMainWindow": "打开主窗口",
     "minimizeQuickChat": "最小化快速对话",
     "closeInputPopup": "关闭输入弹窗",
@@ -710,7 +731,10 @@
   "openSettings": "打开设置",
   "fileCategory": {
     "documentsAndCode": "文档与代码",
-    "allFiles": "所有文件"
+    "allFiles": "所有文件",
+    "audio": "音频",
+    "video": "视频",
+    "images": "图片"
   },
   "tokenPrompt": "输入",
   "tokenCompletion": "输出",

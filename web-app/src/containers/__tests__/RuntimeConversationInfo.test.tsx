@@ -31,3 +31,19 @@ it('renders recovery as a status notice with escaped model-independent text', ()
   expect(screen.getByRole('status')).toHaveTextContent('分步继续 <script>unsafe</script>')
   expect(screen.getByRole('status').querySelector('script')).toBeNull()
 })
+
+describe('Runtime token range copy', () => {
+  it.each([
+    ['en', '900 → 200 tokens'],
+    ['zh-CN', '900 → 200 Token'],
+  ])('localizes the token range in %s', (locale, expected) => {
+    i18n.changeLanguage(locale)
+    render(<TranslationContext.Provider value={{ t: i18n.t, i18n }}>
+      <RuntimeConversationInfo metadata={{ runtime: 'bianbu', compression: {
+        before_tokens: 900, after_tokens: 200, retained_messages: 2, compression_count: 1,
+      } }} />
+    </TranslationContext.Provider>)
+    expect(screen.getByText(expected)).toBeInTheDocument()
+    expect(screen.queryByText(/\{\{/)).not.toBeInTheDocument()
+  })
+})

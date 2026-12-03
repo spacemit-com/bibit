@@ -4,6 +4,7 @@
 /* Linked from 'self' so CSP keeps it: WebView2 drops sonner's runtime <style>
    once index.html's inline <style> makes Tauri hash style-src (voids unsafe-inline). */
 @import 'sonner/dist/styles.css';
+@import './containers/RenderMarkdown.css';
 
 /* Accent tint for neutral toasts (Appearance > Accent color, --primary).
    Set via class, not an inline style prop, so WebView2's hashed style-src
@@ -82,7 +83,15 @@
       opacity: 1;
     }
   }
-  --font-studio: "StudioFeixenSans";
+  /* 品牌/标题字体：Lato Medium(500)。Tailwind 的 @theme inline 不会把
+     --font-sans 输出成自定义属性；若这里写 var(--font-sans)，产物会原样保留
+     一个未定义变量，整条 font-family 在计算值阶段失效。因此显式写完整字面量栈。 */
+  --font-studio:
+    "Lato", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei",
+    "Noto Sans SC", "Source Han Sans SC", "Noto Sans CJK SC",
+    "WenQuanYi Micro Hei", sans-serif, "Apple Color Emoji", "Segoe UI Emoji",
+    "Noto Color Emoji";
   /* UI 字体跟随系统：拉丁走平台栈，中文字体族必须显式列在 sans-serif 之前。
      不列中文族的后果是交给 fontconfig 按 <html lang> 自行决定——lang=zh-CN 落到
      Noto Sans CJK SC，而 lang=en（界面英文 + 中文内容）落到 Noto Sans CJK JP，
@@ -439,73 +448,8 @@ body {
   color: var(--accent-foreground);
 }
 
-/* ==========================================================================
-   语音浮窗磨砂材质（BIT-FLOAT-03）
-
-   只把浮窗原来那块不透明底换成磨砂半透明：底色仍是主题原来的 --background，
-   不带任何彩色，颗粒是叠在底色上的中性噪点。
-
-   为什么不用 backdrop-filter：目标平台（Bianbu / Wayland / labwc 0.9.3）的合成器
-   没有背景模糊实现，Tauri 2.11 的 windowEffects 也只有 macOS / Windows 两套实现；
-   浮窗又是整屏透明 surface，客户端拿不到别的 surface 的像素。所以窗口背后的内容
-   不会被系统糊掉——磨砂感由「降低不透明度 + 细颗粒」表达：底色留在 85% 上下，
-   背后的内容只隐约透出、看不清细节，这正是磨砂玻璃的观感；规格备注也允许
-   系统不支持毛玻璃时降级且不影响可读性。
-
-   作用域锁在 data-glass="voice"（语音输入态）：键盘态按 BIT-FLOAT-10 保持
-   不透明实色底，那个属性由 WindowSurfaceShell 按 voice-input-store 写。
-   ========================================================================== */
-[data-window-surface-shell='voice-overlay'][data-glass='voice'] {
-  background-color: color-mix(in oklch, var(--background) 85%, transparent);
-  /* 磨砂颗粒：一张 160×160 平铺的静态中性噪声（alpha≈8%），深色底上呈细微亮点、
-     浅色底上呈细微暗点，不带色相也没有动画。 */
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0.5 0 0 0 0 0.5 0 0 0 0 0.5 0.16 0 0 0 0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
-  border-color: color-mix(in oklch, var(--border) 60%, transparent);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.1),
-    0 22px 60px rgb(0 0 0 / 0.45);
-}
-
-/* 顶栏跟着一起磨砂，否则卡片顶上会压一条实色断层。 */
-[data-window-surface-shell='voice-overlay'][data-glass='voice'] > header {
-  background: transparent;
-  border-bottom-color: color-mix(in oklch, var(--border) 55%, transparent);
-}
-
-/* 磨砂只铺在卡片这一层：卡片里面的气泡与卡片压回实色，否则背后的桌面/主窗口会透进
-   正文区，可读性跟着底图乱跳。这里只接管显式半透明的中性底（Tailwind 的 /xx 写法），
-   实色气泡（用户消息的 bg-primary / bg-secondary / 绿色气泡）本来就不受影响；
-   header 是卡片材质的一部分，排除在外。 */
-[data-window-surface-shell='voice-overlay'][data-glass='voice'] :is([class*='bg-muted/']):not(header) {
-  background-color: var(--muted);
-}
-
-[data-window-surface-shell='voice-overlay'][data-glass='voice'] :is([class*='bg-background/']):not(header) {
-  background-color: var(--background);
-}
-
-[data-window-surface-shell='voice-overlay'][data-glass='voice'] :is([class*='bg-card/']):not(header) {
-  background-color: var(--card);
-}
-
-[data-window-surface-shell='voice-overlay'][data-glass='voice'] :is([class*='bg-popover/']):not(header) {
-  background-color: var(--popover);
-}
-
-[data-window-surface-shell='voice-overlay'][data-glass='voice'] :is([class*='bg-secondary/']):not(header) {
-  background-color: var(--secondary);
-}
-
-[data-window-surface-shell='voice-overlay'][data-glass='voice'] :is([class*='bg-accent/']):not(header) {
-  background-color: var(--accent);
-}
-
-/* 助手回答也给他一层实色气泡：磨砂只做卡片背景，回答本身压在气泡上，
-   这样长文不会直接铺在磨砂底上、背后内容也透不进正文。用户消息本来
-   就有自己的实色气泡（右对齐），这里只挂助手那一侧。
-
-   作用域只锁浮窗窗面、不锁 data-glass：键盘态虽然是不透明底，但"回答有气泡"
-   是浮窗这一套交互的一部分，两种输入态保持一致，切模式时观感不跳。 */
+/* 浮窗在语音和键盘模式下都使用不透明主题底色，浅色主题为白色。
+   助手回答保留实色气泡，两种输入模式切换时保持一致。 */
 [data-window-surface-shell='voice-overlay'] [data-message-role='assistant'] {
   background-color: var(--secondary);
   border: 1px solid color-mix(in oklch, var(--border) 70%, transparent);
@@ -685,6 +629,13 @@ body {
 [data-window-surface-shell] {
   overflow: hidden;
   isolation: isolate;
+}
+
+/* Radix portals the overlay to the body, outside the shell's overflow clip.
+   Use the same radius as the main shell, including when a dialog opens before
+   the shell mounts (no matching shell means no clip). */
+body:has([data-window-surface-shell="main"][data-maximized="false"]) [data-slot="dialog-overlay"] {
+  clip-path: inset(0 round var(--radius-2xl));
 }
 
 [data-window-surface-shell="main"]:not([data-maximized="true"]) [data-sidebar="sidebar"],

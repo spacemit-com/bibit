@@ -1,10 +1,12 @@
-import { prepareKnowledgeMessage } from '@/lib/knowledge-retrieval'
-import { readSessionKnowledge, saveSessionKnowledge, sessionKnowledgeRaw } from '@/lib/session-knowledge'
+import { readSessionKnowledge, sessionKnowledgeRaw } from '@/lib/session-knowledge'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import type { ChatStatus, UIMessage } from 'ai'
 import { useRuntimeStore } from '@/stores/runtime-store'
-import { formatRuntimeCommandError, type RuntimeSession, type SessionAttachmentRef } from '@/lib/runtime-contract'
+import type { RuntimeSession, SessionAttachmentRef } from '@/lib/runtime-contract'
+import { useTranslation } from '@/i18n/react-i18next-compat'
+import { failureSummary, operationFailure, LocalizedOperationError, type OperationFailure } from '@/lib/operation-failure'
+import { isSessionSubmitNotFound, markSessionTimelineError, sessionCommandFailure, sessionMissingModelReason } from '@/lib/session-command-failure'
 import { projectSessionEvents, sessionMessageToUIMessage, sessionApprovalToPermission, SessionHistoryDependencyError,
   type SessionMessage, type SessionProjectionBaseline } from '@/lib/runtime-session-projection'
 import { markProjectionDone } from '@/lib/stream-timings'
@@ -17,8 +19,12 @@ import { useConversationSyncStore } from '@/stores/conversation-sync-store'
 import { useSessionExecutionStore } from '@/stores/session-execution-store'
 import { SESSION_STORAGE_PREFIX } from '@/constants/chat'
 import { readSessionTitle, sessionTitleKey, sessionTitleRequests } from '@/lib/session-title'
+import { migrateLegacyFileSummaryStorage } from '@/lib/file-summary-storage-migration'
 import { withRuntimeController } from '@/lib/runtime-controller'
 import i18n from '@/i18n/setup'
+import { useChatAttachments } from './useChatAttachments'
+import { toast } from 'sonner'
+import { discardScreenshotPaths } from '@/lib/screenshot-drafts'
 
 type PendingInput = {
   targetId: string
@@ -28,9 +34,14 @@ type PendingInput = {
   skillIds: string[]
   attachments: SessionAttachmentRef[]
   status?: string
+  failure?: OperationFailure
+  retryUnavailable?: boolean
   enableKnowledge?: boolean
+  originalInput?: string
+  question?: string
   draftToken?: string
   preserveDraft?: boolean
+  requestKind?: 'file_summary'
 }
 type HistoryAction = 'edit' | 'delete' | 'regenerate' | 'continue' | 'switch_version'
 type HistoryRequest = { targetId: string; sessionId: string; operationId: string; expectedSeq: number;
@@ -48,8 +59,8 @@ const inputKey = (identity: string) => `bibit:session-input:${identity}`
 function savedInput(identity: string): PendingInput | undefined {
   try {
     const value: PendingInput | undefined = JSON.parse(localStorage.getItem(inputKey(identity)) ?? 'null') ?? undefined
-    // 旧版本记录没有该字段，缺失按关闭处理，否则重试时的匹配会失败。
-    if (value) value.enableKnowledge = value.enableKnowledge === true
+    // 旧版本记录没有该字段，缺失按普通消息处理；只有显式文件总结才恢复类型化通道。
+    if (value) value.requestKind = value.requestKind === 'file_summary' ? value.requestKind : undefined
     return value
   } catch { return undefined }
 }
@@ -61,10 +72,63 @@ function initialInput(sessionId: string): PendingInput | undefined {
   try {
     const value = JSON.parse(sessionStorage.getItem(`${SESSION_STORAGE_PREFIX.INITIAL_MESSAGE}${sessionId}`) ?? 'null')
     if (value?.sessionId !== sessionId || typeof value.targetId !== 'string' || !value.targetId || typeof value.messageId !== 'string' || !value.messageId || typeof value.text !== 'string') return
-    return { targetId: value.targetId, sessionId, messageId: value.messageId, content: value.text,
+    return { targetId: value.targetId, sessionId, messageId: value.messageId,
+      preserveDraft: value.preserveDraft === true,
+      content: typeof value.originalInput === 'string' ? value.originalInput : typeof value.question === 'string' ? value.question : value.text,
       skillIds: Array.isArray(value.skillIds) ? value.skillIds.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0) : [],
-      attachments: [], enableKnowledge: typeof value.enableKnowledge === 'boolean' ? value.enableKnowledge : false }
+      attachments: Array.isArray(value.files) ? value.files.filter((item: unknown): item is SessionAttachmentRef =>
+        !!item && typeof item === 'object' && typeof (item as SessionAttachmentRef).filePath === 'string') : [] }
   } catch { return undefined }
+}
+
+function clearAcceptedScreenshots(input: PendingInput) {
+  const key = JSON.stringify([input.targetId, input.sessionId])
+  const paths = new Set(input.attachments.flatMap(attachment => attachment.filePath ? [attachment.filePath] : []))
+  if (!paths.size) return
+  const localPaths = [...new Set(useChatAttachments.getState().getAttachments(key)
+    .flatMap(attachment => attachment.screenshot && attachment.path && attachment.filePath && paths.has(attachment.filePath) ? [attachment.path] : []))]
+  const acceptedScreenshotPaths = new Set(localPaths)
+  const removeAcceptedAttachments = (removeScreenshots: boolean) => useChatAttachments.getState().setAttachments(key, current =>
+    current.filter(attachment => {
+      if (!attachment.filePath || !paths.has(attachment.filePath)) return true
+      if (attachment.screenshot && acceptedScreenshotPaths.has(attachment.path ?? '')) return !removeScreenshots
+      return false
+    }))
+  // Runtime 已接受消息：普通附件立即清掉；截图保留到本地文件删除成功，
+  // 但标记为已提交，避免清理失败时再次发送。
+  useChatAttachments.getState().setAttachments(key, current => current.map(attachment =>
+    attachment.screenshot && attachment.filePath && paths.has(attachment.filePath)
+      ? { ...attachment, submitted: true, screenshotPendingMessageId: undefined, unknownRetryContent: undefined }
+      : attachment))
+  if (localPaths.length) {
+    removeAcceptedAttachments(false)
+    const removeScreenshotPath = (path: string) => useChatAttachments.getState().setAttachments(key, current =>
+      current.filter(attachment => !(attachment.screenshot && attachment.path === path)))
+    void Promise.allSettled(localPaths.map(path =>
+      discardScreenshotPaths([path]).then(() => removeScreenshotPath(path))))
+      .then(results => {
+        const failed = results.find(result => result.status === 'rejected')
+        if (failed?.status === 'rejected') toast.error(failureSummary(operationFailure('chat:screenshotCleanupFailed', failed.reason)))
+      })
+  } else removeAcceptedAttachments(true)
+}
+
+function updatePendingScreenshots(input: PendingInput, status: 'sending' | 'unknown' | 'failed') {
+  const paths = new Set(input.attachments.map(attachment => attachment.filePath))
+  if (!paths.size) return
+  const key = JSON.stringify([input.targetId, input.sessionId])
+  useChatAttachments.getState().setAttachments(key, current => current.map(attachment =>
+    attachment.screenshot && attachment.filePath && paths.has(attachment.filePath) &&
+    (!attachment.screenshotPendingMessageId || attachment.screenshotPendingMessageId === input.messageId)
+      ? { ...attachment, submitted: status === 'sending',
+          screenshotPendingMessageId: status === 'failed' ? undefined : input.messageId,
+          unknownRetryContent: status === 'unknown' ? input.content : undefined }
+      : attachment))
+}
+
+function acceptedInputResult(input: PendingInput) {
+  return { skillIds: input.skillIds,
+    attachmentFilePaths: input.attachments.map(attachment => attachment.filePath) }
 }
 
 function clearInitialInput(input: PendingInput) {
@@ -83,6 +147,13 @@ async function command<T>(name: string, args: Record<string, unknown>, beforeInv
  * `anchorSeq` 由搜索结果传入，表示首屏窗口要以这条消息结尾。
  */
 export function useSessionConversation(sessionId: string, enabled: boolean, anchorSeq?: number) {
+  // 0.1.28 曾把原始总结协议写入普通会话缓存；任何草稿/标题读取前先同步完成一次性清理。
+  const summaryMigrationChecked = useRef(false)
+  if (!summaryMigrationChecked.current) {
+    summaryMigrationChecked.current = true
+    migrateLegacyFileSummaryStorage()
+  }
+  const { t } = useTranslation()
   const epoch = useRuntimeStore(state => state.runtimeEpoch)
   const runtimeId = useRuntimeStore(state => state.runtimeId)
   const source = useSessionFeed(sessionId, epoch, enabled, anchorSeq)
@@ -112,11 +183,11 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       const value = projectSessionEvents(feed?.events ?? [], feed?.hiddenRunIds, feedIdentity, projectionBaseline.current)
       markProjectionDone(performance.now() - startedAt, feed?.sessionId, feed?.events, value.messages)
       projectionBaseline.current = { events: feed?.events ?? [], hiddenRunIds: feed?.hiddenRunIds ?? [], identity: feedIdentity, projection: value }
-      return { value, error: '', missing: false }
+      return { value, error: undefined, missing: false }
     }
     catch (cause) {
       projectionBaseline.current = undefined
-      return { value: projectSessionEvents([]), error: formatRuntimeCommandError(cause), missing: cause instanceof SessionHistoryDependencyError }
+      return { value: projectSessionEvents([]), error: operationFailure('chat:sessionReadFailed', cause), missing: cause instanceof SessionHistoryDependencyError }
     }
   }, [feed?.events, feed?.hiddenRunIds, feedIdentity])
   const projection = projected.value
@@ -136,11 +207,10 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
   // 已读水位：当会话在视口中且被聚焦（用户真正打开并查看）时，把当前 feed
   // 的 renderedSeq 与最新终态 run 推进到本地水位，侧栏据此清掉“完成未读”。
   useSessionReadState(targetId, feed ? sessionId : undefined, feed, summary ? [summary] : [])
-  const [error, setError] = useState('')
+  const [failure, setFailure] = useState<OperationFailure>()
   const [stopping, setStopping] = useState(false)
   const sending = useRef(new Set<string>())
   const preparation = useRef(new Map<string, AbortController>())
-  const [preparing, setPreparing] = useState<{ identity: string; messageId: string; question: string }>()
   // 会话生命周期：换会话、换 runtime epoch、组件卸载。会话流重订阅会把 feed 打回
   // undefined（会话切换或订阅失效时 useSessionFeed 会 installFeed(undefined)），连带 identity 归零，
   // 但那只是 UI 订阅的抖动，不是会话生命周期变化——在途发送只认这里。
@@ -168,10 +238,10 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       const pending: HistoryRequest | null = JSON.parse(localStorage.getItem(key) ?? 'null')
       if (pending && feed.events.some(event => event.type === 'conversation/changed' && event.data.operation_id === pending.operationId)) {
         localStorage.removeItem(key)
-        setError('')
+        setFailure(undefined)
         setPendingHistory(null)
       } else setPendingHistory(pending)
-    } catch { setError(i18n.t('chat:historyPendingUnreadable')) }
+    } catch { setFailure(operationFailure('chat:historyPendingUnreadable')) }
   }, [identity, feed?.events, sessionId])
   const titleAttempts = useRef(new Set<string>())
 
@@ -198,7 +268,7 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       const selected = useThreads.getState()
       if (currentIdentity.current !== identity || selected.currentThreadId !== sessionId || selected.currentThreadTargetId !== feed.targetId || (state.prompt === previous.prompt && state.draftToken === previous.draftToken)) return
       try { localStorage.setItem(key, JSON.stringify({ content: state.prompt, draftToken: state.draftToken })) }
-      catch (cause) { setError(formatRuntimeCommandError(cause)) }
+      catch (cause) { setFailure(operationFailure('chat:sessionSaveFailed', cause)) }
     })
     return () => { unsubscribe(); window.removeEventListener('storage', restoreKnowledge) }
   }, [identity, sessionId, feed?.targetId])
@@ -209,17 +279,16 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
     const input = savedInput(storageIdentity)
     if (!input || !projection.inputs[input.messageId]) return
     clearSavedInput(storageIdentity, input.messageId)
-    clearInitialInput(input)
+    clearInitialInput(input); clearAcceptedScreenshots(input)
     const original = readSessionKnowledge(feed.targetId, sessionId, input.messageId, input.content)?.originalInput
     if (!input.preserveDraft && input.draftToken === usePrompt.getState().draftToken &&
       (usePrompt.getState().prompt === input.content || usePrompt.getState().prompt === original)) usePrompt.getState().resetPrompt()
   }, [identity, feed?.targetId, sessionId, projection.inputs])
 
   useEffect(() => {
-    // 快照重载会重建 pending，但本地已知终态的输入（失败的、回执未知的）要么从未
-    // 交给 Runtime，要么还没被确认，丢掉就等于抹掉用户唯一的重试入口。
-    setPending(items => items.filter(item => item.status === 'failed' || item.status === 'unknown'))
-    setError('')
+    // 重订阅不能丢掉仍在提交的输入，也不能抹掉失败或回执未知输入的重试入口。
+    setPending(items => items.filter(item => item.status === 'sending' || item.status === 'failed' || item.status === 'unknown'))
+    setFailure(undefined)
     setStopping(false)
     if (!identity || !feed) return
     let active = true
@@ -228,7 +297,7 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
         ...inputs.filter(input => input.targetId === feed.targetId && input.sessionId === sessionId && !existing.some(item => item.messageId === input.messageId)).map(input => ({ ...input, status: 'unknown' })),
         ...existing,
       ])
-    }).catch(cause => { if (active) setError(formatRuntimeCommandError(cause)) })
+    }).catch(cause => { if (active) setFailure(operationFailure('chat:sessionPendingReadFailed', cause)) })
     return () => { active = false }
   }, [identity, sessionId, feed?.targetId])
 
@@ -255,7 +324,7 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       if (current?.title && thread?.metadata?.targetId === feed?.targetId && !thread?.metadata?.titleSetManually && thread.title !== current.title) {
         threads.setThreads(Object.values(threads.threads).map(item => item.id === sessionId ? { ...item, title: current.title } : item))
       }
-    }).catch(cause => { if (active) setError(formatRuntimeCommandError(cause)) })
+    }).catch(cause => { if (active) setFailure(operationFailure('chat:sessionReadFailed', cause)) })
     return () => { active = false }
   }, [identity, sessionId, feed?.summaryVersion])
 
@@ -268,7 +337,7 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
     const request = command('runtime_session_generate_title', { expectedTargetId: feed.targetId, sessionId, messageId: input.messageId, content: input.content }).then(() => {
       const current = readSessionTitle(key)
       if (current?.messageId === input.messageId && !current.manual) localStorage.setItem(key, JSON.stringify({ ...current, done: true }))
-    }).catch(cause => { if (currentIdentity.current === identity) setError(formatRuntimeCommandError(cause)) }).finally(() => { sessionTitleRequests.delete(key) })
+    }).catch(cause => { if (currentIdentity.current === identity) setFailure(operationFailure('chat:sessionTitleUpdateFailed', cause)) }).finally(() => { sessionTitleRequests.delete(key) })
     sessionTitleRequests.set(key, request)
   }, [identity, feed, sessionId, projection.inputs])
 
@@ -280,7 +349,7 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
   const executionKey = identity
   const executionView = feed?.summary?.sessions?.find(item => item.id === sessionId)
   const unclaimedInputs = identity
-    ? pending.filter(input => input.targetId === feed?.targetId && input.sessionId === sessionId && !projection.inputs[input.messageId]).length
+    ? pending.filter(input => input.status !== 'failed' && input.targetId === feed?.targetId && input.sessionId === sessionId && !projection.inputs[input.messageId]).length
     : 0
   const pendingApprovals = approvals.filter(approval => approval.status === 'pending').length
   useEffect(() => {
@@ -351,7 +420,7 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
     })
   }, [projection.messages, projection.inputs, feed?.resourceBaseUrl, feed?.targetId, sessionId, feedIdentity])
 
-  type SendOptions = { skillIds?: string[]; enableKnowledge?: boolean; messageId?: string; preserveDraft?: boolean }
+  type SendOptions = { skillIds?: string[]; enableKnowledge?: boolean; messageId?: string; preserveDraft?: boolean; requestKind?: 'file_summary'; initial?: boolean }
   const send = useCallback(async (
     content: string,
     retry?: PendingInput,
@@ -363,7 +432,6 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       ? { skillIds: skillIdsOrOptions, enableKnowledge }
       : skillIdsOrOptions
     const skillIds = options.skillIds ?? []
-    const knowledgeEnabled = options.enableKnowledge ?? false
     if (!identity || !feed || feed.paused || projected.error) throw new Error(i18n.t('chat:sessionNotReady'))
     // 这条输入属于哪个会话生命周期；feed/identity 只是订阅态，不能拿来判定是否放弃发送。
     const started = lifetime.current
@@ -373,8 +441,9 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
     if (sending.current.has(identity)) throw new Error(i18n.t('chat:awaitingInputReceipt'))
     const storageIdentity = JSON.stringify([feed.targetId, sessionId])
     const saved = savedInput(storageIdentity)
-    const matches = (input: PendingInput) => (input.enableKnowledge === knowledgeEnabled)
-      && (input.content === content || readSessionKnowledge(input.targetId, input.sessionId, input.messageId, input.content)?.originalInput === content)
+    const originalContent = (input: PendingInput) => readSessionKnowledge(input.targetId, input.sessionId, input.messageId, input.content)?.originalInput
+      ?? input.originalInput ?? input.question ?? input.content
+    const matches = (input: PendingInput) => input.content === content || originalContent(input) === content
     const previous = retry ?? (saved && matches(saved) ? saved : undefined) ?? pending.find(input => input.status === 'unknown' && matches(input) && input.targetId === feed.targetId && input.sessionId === sessionId)
     if (previous && (previous.targetId !== feed.targetId || previous.sessionId !== sessionId)) throw new Error(i18n.t('chat:inputTargetChanged'))
     const priorUncertain = Boolean(previous && (saved?.messageId === previous.messageId || previous.status === 'unknown'))
@@ -387,50 +456,39 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       content,
       skillIds: [...new Set(skillIds)],
       attachments,
-      enableKnowledge: knowledgeEnabled,
       draftToken: draftAtStart.draftToken,
       ...(options.preserveDraft ? { preserveDraft: true } : {}),
+      ...(options.requestKind ? { requestKind: options.requestKind } : {}),
     }
     const input: PendingInput = {
       ...sourceInput,
+      failure: undefined,
+      retryUnavailable: undefined,
+      content: priorUncertain ? sourceInput.content : originalContent(sourceInput),
       draftToken: sourceInput.draftToken ?? (!priorUncertain ? draftAtStart.draftToken : undefined),
-      attachments: [...new Map(sourceInput.attachments.map(attachment => [attachment.resourceId, attachment])).values()],
+      attachments: priorUncertain ? sourceInput.attachments
+        : [...new Map(sourceInput.attachments.map(attachment => [attachment.filePath, attachment])).values()],
     }
     sending.current.add(identity)
     const controller = new AbortController()
     preparation.current.set(identity, controller)
     let submissionStarted = false
     try {
-      let knowledge = readSessionKnowledge(feed.targetId, sessionId, input.messageId, input.content)
-      const enableKnowledge = input.enableKnowledge ?? false
-      if (!knowledge && !priorUncertain && enableKnowledge) {
-        setPreparing({ identity, messageId: input.messageId, question: input.content })
-        let rejectCancelled: () => void = () => undefined
-        const cancelled = new Promise<never>((_, reject) => {
-          rejectCancelled = () => reject(cancel())
-          controller.signal.addEventListener('abort', rejectCancelled, { once: true })
-        })
-        const prepared = await Promise.race([prepareKnowledgeMessage(input.content, enableKnowledge), cancelled])
-          .finally(() => controller.signal.removeEventListener('abort', rejectCancelled))
-        if (abandoned()) throw cancel()
-        input.content = prepared.prompt
-        if (prepared.context) {
-          knowledge = { version: 1, originalInput: sourceInput.content, ...prepared, context: prepared.context }
-          saveSessionKnowledge(feed.targetId, sessionId, input.messageId, knowledge)
-        }
-      }
       if (abandoned()) throw cancel()
-      setPreparing(current => current?.identity === identity ? undefined : current)
-      localStorage.setItem(inputKey(storageIdentity), JSON.stringify(input))
+      if (input.requestKind !== 'file_summary') localStorage.setItem(inputKey(storageIdentity), JSON.stringify(input))
       const titleKey = sessionTitleKey(feed.targetId, sessionId)
       if (!readSessionTitle(titleKey) && !projection.messages.some(message => message.role === 'user')) {
-        localStorage.setItem(titleKey, JSON.stringify({ messageId: input.messageId, content: knowledge?.question ?? content }))
+        const titleContent = input.requestKind === 'file_summary' ? i18n.t('chat:fileResults.summaryTitle') : input.content
+        localStorage.setItem(titleKey, JSON.stringify({ messageId: input.messageId, content: titleContent }))
       }
       // 本地提交立即进入忙碌，不等待 Runtime 的事件或摘要帧。
       useSessionExecutionStore.getState().markSubmit(identity)
+      updatePendingScreenshots(input, 'sending')
+      if (!options.initial) setFailure(undefined)
       setPending(items => [...items.filter(item => item.messageId !== input.messageId), { ...input, status: 'sending' }])
       const receipt = await command<{ accepted: boolean; status: string }>('runtime_session_submit', { request: {
         targetId: input.targetId, sessionId, messageId: input.messageId, content: input.content, skillIds: input.skillIds, attachments: input.attachments,
+        ...(input.requestKind ? { requestKind: input.requestKind } : {}),
       } }, () => {
         if (abandoned()) throw cancel()
         preparation.current.delete(identity)
@@ -438,13 +496,25 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       })
       if (!receipt.accepted) throw { code: 'input_rejected', message: receipt.status || i18n.t('chat:inputNotAccepted') }
       clearSavedInput(storageIdentity, input.messageId)
-      clearInitialInput(input)
-      if (currentIdentity.current !== identity) return { skillIds: input.skillIds }
+      clearInitialInput(input); clearAcceptedScreenshots(input)
+      if (currentIdentity.current !== identity) {
+        // 只清理发送时的原会话草稿，不能修改当前会话或后来重写的草稿。
+        if (!input.preserveDraft && input.draftToken) {
+          const key = `bibit:session-draft:${storageIdentity}`
+          try {
+            const draft = JSON.parse(localStorage.getItem(key) ?? 'null')
+            if (draft?.draftToken === input.draftToken && draft.content === draftAtStart.prompt) {
+              localStorage.setItem(key, JSON.stringify({ content: '', draftToken: crypto.randomUUID() }))
+            }
+          } catch { /* 缓存损坏时保留草稿，已接受的输入不能改判失败。 */ }
+        }
+        return acceptedInputResult(input)
+      }
       if (!input.preserveDraft && usePrompt.getState().draftToken === input.draftToken &&
         usePrompt.getState().prompt === draftAtStart.prompt) usePrompt.getState().resetPrompt()
       setPending(items => items.map(item => item.messageId === input.messageId ? { ...item, status: receipt.status } : item))
-      setError('')
-      return { skillIds: input.skillIds }
+      setFailure(undefined)
+      return acceptedInputResult(input)
     } catch (cause) {
       if (!submissionStarted && !priorUncertain) {
         clearInitialInput(input)
@@ -455,29 +525,65 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       // 导出处按会话过滤，不会串到别的会话。
       if (isCancelled(cause) && !submissionStarted) setPending(items => [...items.filter(item => item.messageId !== input.messageId),
         { ...input, content: sourceInput.content, status: priorUncertain ? 'unknown' : 'failed' }])
-      if (!alive(started)) throw cause
-      if (accepted.current[input.messageId]) {
+      if (currentIdentity.current === identity && accepted.current[input.messageId]) {
         clearSavedInput(storageIdentity, input.messageId)
-        clearInitialInput(input)
-        return { skillIds: input.skillIds }
+        clearInitialInput(input); clearAcceptedScreenshots(input)
+        return acceptedInputResult(input)
       }
       const detail = cause && typeof cause === 'object' ? cause as Record<string, unknown> : {}
       const details = detail.details && typeof detail.details === 'object' ? detail.details as Record<string, unknown> : {}
       const httpStatus = Number(details.httpStatus ?? detail.status)
-      const definite = !submissionStarted ? !priorUncertain : (!previous && details.submissionState === 'not_sent') || ['input_rejected', 'invalid_request', 'session_conflict', 'session_not_found', 'unsupported_operation', 'permission_denied'].includes(String(detail.code)) || (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408)
+      const definite = !submissionStarted ? !priorUncertain : (!priorUncertain && details.submissionState === 'not_sent') || ['input_rejected', 'invalid_request', 'session_conflict', 'session_not_found', 'unsupported_operation', 'permission_denied'].includes(String(detail.code)) || (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408)
+      // 供调用方区分“确定没提交”和“回执未知”：后者必须复用原内容，否则会开出新消息。
+      if (definite && cause && typeof cause === 'object') {
+        try { Object.assign(cause, { submissionDefinite: true }) } catch { /* 只读错误对象按未知回执保守处理 */ }
+      }
       if (definite) {
+        clearInitialInput(input)
         clearSavedInput(storageIdentity, input.messageId)
         const key = sessionTitleKey(feed.targetId, sessionId)
         const title = readSessionTitle(key)
         if (title?.messageId === input.messageId && !title.manual && !title.done) localStorage.removeItem(key)
       }
-      setPending(items => items.map(item => item.messageId === input.messageId ? { ...item, status: definite ? 'failed' : 'unknown' } : item))
-      setError(formatRuntimeCommandError(cause))
+      updatePendingScreenshots(input, definite ? 'failed' : 'unknown')
+      const active = alive(started)
+      const inline = submissionStarted && !options.initial
+      const sessionGone = submissionStarted && isSessionSubmitNotFound(cause)
+      const sendFailure = sessionCommandFailure('send', isCancelled(cause) ? new LocalizedOperationError('chat:sendCancelled') : cause)
+      const modelRejected = definite && !priorUncertain && sessionMissingModelReason(cause) !== undefined
+      const draft = usePrompt.getState()
+      const original = originalContent(sourceInput)
+      // Keep the rejected input in the draft or in the retry row, whichever preserves it.
+      const restoreAsDraft = !inline && active && modelRejected &&
+        !input.preserveDraft && !input.requestKind && input.skillIds.length === 0 && input.attachments.length === 0 &&
+        draft.draftToken === input.draftToken && (!draft.prompt || draft.prompt === original)
+      if (restoreAsDraft && draft.prompt !== original) draft.setPrompt(original)
+      setPending(items => restoreAsDraft
+        ? items.filter(item => item.messageId !== input.messageId)
+        : items.map(item => item.messageId === input.messageId ? {
+          ...item,
+          status: definite ? 'failed' : 'unknown',
+          failure: inline && definite ? sendFailure : undefined,
+          ...(sessionGone ? { retryUnavailable: true } : {}),
+        } : item))
+      if (!active) throw cause
+      if (modelRejected || sessionGone) {
+        // This rejection did not start a run. Release the local busy state if this
+        // input was its only cause, including when no Runtime execution view arrived.
+        const execution = useSessionExecutionStore.getState()
+        const entry = execution.executions[identity]
+        const hasOtherInput = pending.some(item => item.messageId !== input.messageId && item.status !== 'failed' &&
+          item.targetId === input.targetId && item.sessionId === sessionId && !projection.inputs[item.messageId])
+        if (!hasOtherInput && entry?.source === 'submit' && !entry.runId && entry.phase !== 'waiting_approval') {
+          execution.clear(identity)
+        }
+      }
+      if (inline) throw markSessionTimelineError(cause)
+      setFailure(sendFailure)
       throw cause
     } finally {
       sending.current.delete(identity)
       preparation.current.delete(identity)
-      setPreparing(current => current?.identity === identity ? undefined : current)
     }
   }, [identity, feed, sessionId, waiting, pending, projection.messages, projected.error])
 
@@ -487,14 +593,14 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
     const input = initialInput(sessionId)
     if (waiting) return
     if (!input || input.targetId !== feed.targetId) return
-    if (projection.inputs[input.messageId]) { clearInitialInput(input); return }
+    if (projection.inputs[input.messageId]) { clearInitialInput(input); clearAcceptedScreenshots(input); return }
     const key = JSON.stringify([input.targetId, sessionId, input.messageId])
     if (attemptedInitial.current.has(key)) return
     attemptedInitial.current.add(key)
-    if (!usePrompt.getState().prompt) usePrompt.setState({ prompt: input.content, draftToken: crypto.randomUUID() })
+    if (!input.preserveDraft && !usePrompt.getState().prompt) usePrompt.setState({ prompt: input.content, draftToken: crypto.randomUUID() })
     // 未知回执保留原输入，重开页面不自动重试；用户确认重试时复用原 ID。
     if (savedInput(JSON.stringify([input.targetId, sessionId]))?.messageId === input.messageId) return
-    void send(input.content, input).then(() => {
+    void send(input.content, input, [], { initial: true }).then(() => {
     }).catch(() => undefined)
   }, [identity, feed, sessionId, waiting, projection.inputs, send, projected.error])
 
@@ -508,24 +614,24 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
     useSessionExecutionStore.getState().markStopping(identity)
     try { await command('runtime_session_cancel', { sessionId, runId: activeRunId, expectedTargetId: feed.targetId }) }
     catch (cause) {
-      if (currentIdentity.current === identity) { setStopping(false); setError(formatRuntimeCommandError(cause)) }
+      if (currentIdentity.current === identity) { setStopping(false); setFailure(operationFailure('chat:sessionStopFailed', cause)) }
     }
   }, [identity, feed, activeRunId, sessionId, stopping])
   useEffect(() => { setStopping(false) }, [activeRunId])
 
   const changeHistory = useCallback(async (action: HistoryAction, messageId: string, content?: string) => {
-    const reject = (message: string): never => { setError(message); throw new Error(message) }
-    if (!identity || !feed || feed.paused || projected.error) return reject(i18n.t('chat:sessionNotReady'))
+    const reject = (key: string): never => { setFailure(operationFailure(key)); throw new LocalizedOperationError(key) }
+    if (!identity || !feed || feed.paused || projected.error) return reject('chat:sessionNotReady')
     const message = projection.allMessages.find(item => item.id === messageId)
-    if (message?.compression) return reject(i18n.t('chat:historyCompressedUnsupported'))
+    if (message?.compression) return reject('chat:historyCompressedUnsupported')
     if (historySending.current.has(identity)) return
     const key = historyKey(feed.targetId, sessionId)
     let saved: HistoryRequest | null
     try { saved = JSON.parse(localStorage.getItem(key) ?? 'null') }
-    catch { return reject(i18n.t('chat:historyPendingUnreadable')) }
+    catch { return reject('chat:historyPendingUnreadable') }
     if (saved && (saved.targetId !== feed.targetId || saved.sessionId !== sessionId || saved.action !== action
-      || saved.messageId !== messageId || saved.content !== content)) return reject(i18n.t('chat:historyPendingUnconfirmed'))
-    if (!saved && (activeRunId || waiting || pending.some(input => !projection.inputs[input.messageId]))) return reject(i18n.t('chat:waitForRunAndInputs'))
+      || saved.messageId !== messageId || saved.content !== content)) return reject('chat:historyPendingUnconfirmed')
+    if (!saved && (activeRunId || waiting || pending.some(input => !projection.inputs[input.messageId]))) return reject('chat:waitForRunAndInputs')
     const request: HistoryRequest = saved ?? { targetId: feed.targetId, sessionId, operationId: crypto.randomUUID(),
       expectedSeq: feed.events.at(-1)?.seq ?? 0, action, messageId, ...(content === undefined ? {} : { content }) }
     historySending.current.add(identity)
@@ -534,9 +640,9 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
       localStorage.setItem(key, JSON.stringify(request))
       setPendingHistory(request)
       const receipt = await command<{ accepted: boolean; operationId: string }>('runtime_session_history', { request })
-      if (!receipt.accepted || receipt.operationId !== request.operationId) throw new Error(i18n.t('chat:historyReceiptUnconfirmed'))
+      if (!receipt.accepted || receipt.operationId !== request.operationId) throw new LocalizedOperationError('chat:historyReceiptUnconfirmed')
       if (JSON.parse(localStorage.getItem(key) ?? 'null')?.operationId === request.operationId) localStorage.removeItem(key)
-      if (currentIdentity.current === identity) { setPendingHistory(null); setError(''); source.retry() }
+      if (currentIdentity.current === identity) { setPendingHistory(null); setFailure(undefined); source.retry() }
     } catch (cause) {
       if (currentIdentity.current === identity && confirmedHistory.current.has(request.operationId)) return
       const detail = cause && typeof cause === 'object' ? cause as Record<string, unknown> : {}
@@ -546,7 +652,7 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
         localStorage.removeItem(key)
         if (currentIdentity.current === identity) setPendingHistory(null)
       }
-      if (currentIdentity.current === identity) setError(formatRuntimeCommandError(cause))
+      if (currentIdentity.current === identity) setFailure(sessionCommandFailure('history', cause))
       throw cause
     } finally {
       historySending.current.delete(identity)
@@ -617,18 +723,14 @@ export function useSessionConversation(sessionId: string, enabled: boolean, anch
 
   return {
     feed, projection,
-    messages: preparing && preparing.identity === identity ? [...messages, {
-      id: preparing.messageId, role: 'user' as const,
-      parts: [{ type: 'text' as const, text: preparing.question }],
-      metadata: { sessionFeed: true, knowledgeRetrieving: true },
-    }] : messages,
+    messages,
     send, stop, stopping, waiting, changeHistory, historyBusy, versions, switchVersion,
     pendingHistory: ownedHistory, retryHistory,
     ready: Boolean(identity && !feed?.paused && !projected.error),
     halted: Boolean(source.halted),
-    status: (preparing?.identity === identity && preparing ? 'submitted' : executionBusy || Boolean(activeRunId) ? 'streaming' : 'ready') as ChatStatus,
+    status: (executionBusy || Boolean(activeRunId) ? 'streaming' : 'ready') as ChatStatus,
     pending: identity ? pending.filter(input => input.targetId === feed?.targetId && input.sessionId === sessionId && !projection.inputs[input.messageId]) : [],
-    error: enabled ? error || source.error || (projected.missing && feed?.hasMore ? i18n.t('chat:historyDependencyLoading') : projected.error) || (ownedHistory && !historyBusy ? i18n.t('chat:historyResultUnconfirmed') : '') : '',
+    error: enabled ? (failure && failureSummary(failure)) || source.error || (projected.missing && feed?.hasMore ? t('chat:historyDependencyLoading') : projected.error && failureSummary(projected.error)) || (ownedHistory && !historyBusy ? t('chat:historyResultUnconfirmed') : '') : '',
     loadOlder: source.loadOlder,
     retry: source.retry,
     /** 展示的是「以命中消息结尾」的历史窗口，还是最新窗口。 */

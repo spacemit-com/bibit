@@ -60,8 +60,21 @@ fn attachment_mime(path: &std::path::Path) -> Option<&'static str> {
 fn session_attachment_refs(attachments: &[super::SessionAttachmentRef]) -> Vec<Value> {
     attachments
         .iter()
-        .map(|attachment| json!({"resource_id": attachment.resource_id}))
+        .map(|attachment| {
+            json!({
+                "file_path": attachment.file_path,
+                "file_name": attachment.file_name,
+                "file_type": attachment.file_type,
+            })
+        })
         .collect()
+}
+
+/// 当前进程要连的 Runtime 基地址（含 `BIBIT_BIANBU_RUNTIME_URL` 覆盖）。
+///
+/// 抽成公开函数是为了让诊断报告能显示**真正生效的地址**，而不是再抄一份默认值。
+pub fn base_url_from_env() -> String {
+    std::env::var("BIBIT_BIANBU_RUNTIME_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into())
 }
 
 pub struct BianbuHttpDriver {
@@ -76,9 +89,7 @@ pub struct BianbuHttpDriver {
 
 impl BianbuHttpDriver {
     pub fn from_env() -> Result<Self, RuntimeError> {
-        let raw =
-            std::env::var("BIBIT_BIANBU_RUNTIME_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into());
-        Self::new(&raw)
+        Self::new(&base_url_from_env())
     }
 
     pub fn new(raw: &str) -> Result<Self, RuntimeError> {
@@ -86,6 +97,7 @@ impl BianbuHttpDriver {
             .map_err(|error| runtime_error(format!("Bianbu Runtime 地址无效: {error}")))?;
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
             .build()
@@ -112,6 +124,20 @@ impl BianbuHttpDriver {
             approvals: Arc::new(Mutex::new(HashMap::new())),
             lifecycle: Mutex::new(None),
         })
+    }
+
+    /// 只读探活：返回 `/runtime/status` 的完整视图，不做就绪判断，也不改任何状态。
+    ///
+    /// 与 `RuntimeDriver::check()` 的区别是它**不把「未就绪」当错误**：诊断要能把
+    /// `STARTING` / `DEGRADED` 这类中间态原样报给用户，而 `check()` 只回一个布尔。
+    /// 这个调用不启动 Runtime、不取 `ControllerLease`，因此 GUI 持有控制权时也能跑。
+    pub async fn probe_status(&self) -> Result<RuntimeStatusView, RuntimeError> {
+        let client = self.client.clone();
+        let url = self.endpoint("runtime/status")?;
+        let response = self
+            .send_retrying(|| Ok(client.get(url.clone())), "连接 Bianbu Runtime")
+            .await?;
+        parse_data_response(response, "读取 Bianbu Runtime 状态失败").await
     }
 
     /// 发送请求并对"瞬态 stale keep-alive 连接"失败自动重试一次。
@@ -482,9 +508,7 @@ impl RuntimeDriver for BianbuHttpDriver {
             session_management: true,
             context_clear: true,
             title_generation: true,
-            // Runtime 只接受 prompt 里的 attachments 元数据，没有附件上传/删除端点
-            // （POST /sessions/{id}/attachments 返回 404）。等 Runtime 实现后再打开。
-            session_attachments: false,
+            session_attachments: true,
             skill_selection: true,
             // Runtime 提供 GET /sessions/search（跨会话正文检索）。旧 Runtime 返回 404 时
             // 界面只保留标题结果，不把失败包装成"搜不到"。
@@ -581,9 +605,22 @@ impl RuntimeDriver for BianbuHttpDriver {
         let client = self.client.clone();
         let url = self.session_endpoint(&request.session_id, &["prompt"])?;
         let attachments = session_attachment_refs(&request.attachments);
+        let is_file_summary = request.request_kind == Some(super::FileRequestKind::FileSummary);
+        // main 的普通消息通道由 Intent 识别完整总结前缀，正文不进入 Runtime。
         let payload = json!({"message_id": request.message_id, "content": request.content, "skill_ids": request.skill_ids, "attachments": attachments});
         let response = self
-            .send_retrying(|| Ok(client.post(url.clone()).json(&payload)), "发送")
+            .send_retrying(
+                || {
+                    let builder = client.post(url.clone()).json(&payload);
+                    // 本地文件总结允许较长提交时间，继续复用 session/run 的事件与取消流程。
+                    Ok(if is_file_summary {
+                        builder.timeout(Duration::from_millis(180_000))
+                    } else {
+                        builder
+                    })
+                },
+                "发送",
+            )
             .await?;
         let mut result: super::SessionSubmitResult =
             parse_data_response(response, "发送失败").await?;
@@ -615,9 +652,11 @@ impl RuntimeDriver for BianbuHttpDriver {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| runtime_error("附件文件名无效"))?
             .to_owned();
+        // Runtime 不限后缀：图片按 magic byte 识别，其余按扩展名归类为 file。
+        // 这里只挑一个 multipart Content-Type，认不出就交给 octet-stream。
         let mime = attachment_mime(std::path::Path::new(&name))
             .or_else(|| attachment_mime(source))
-            .ok_or_else(|| runtime_error("不支持的附件类型"))?;
+            .unwrap_or("application/octet-stream");
         let payload = tokio::fs::read(source)
             .await
             .map_err(|e| runtime_error(format!("读取附件失败: {e}")))?;
@@ -639,26 +678,26 @@ impl RuntimeDriver for BianbuHttpDriver {
                 "上传附件",
             )
             .await?;
-        parse_data_response(response, "上传附件失败").await
+        let mut attachment: super::SessionAttachment =
+            parse_data_response(response, "上传附件失败").await?;
+        attachment.preview_url = attachment.preview_url.and_then(|value| {
+            let url = self.base_url.join(&value).ok()?;
+            (matches!(url.scheme(), "http" | "https")
+                && url.origin() == self.base_url.origin()
+                && url.username().is_empty()
+                && url.password().is_none())
+                .then(|| url.to_string())
+        });
+        Ok(attachment)
     }
     async fn session_attachment_delete(
         &self,
-        session: &str,
-        resource_id: &str,
+        _session: &str,
+        _file_path: &str,
     ) -> Result<(), RuntimeError> {
-        let client = self.client.clone();
-        let url = self.session_endpoint(session, &["attachments", resource_id])?;
-        let response = self
-            .send_retrying(|| Ok(client.delete(url.clone())), "删除附件")
-            .await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(runtime_error(format!(
-                "删除附件失败: HTTP {}",
-                response.status()
-            )))
-        }
+        // Runtime 上传的字节留在 Agent workspace，没有删除端点；移除 chip 只是
+        // 本地操作。这里保持 no-op，避免把「移除附件」做成报错。
+        Ok(())
     }
     async fn session_cancel(&self, session: &str, run: &str) -> Result<(), RuntimeError> {
         let current = self.get_session(session).await?;
@@ -1281,7 +1320,7 @@ fn next_event_seq_after(envelope: &Value) -> u64 {
     }
 }
 
-fn map_session_event(run_id: &str, item: &Value) -> Option<DriverEvent> {
+pub(super) fn map_session_event(run_id: &str, item: &Value) -> Option<DriverEvent> {
     let event_type = item.get("type")?.as_str()?;
     let data = item.get("data").unwrap_or(&Value::Null);
     let event = match event_type {
@@ -1570,12 +1609,18 @@ mod tests {
     #[test]
     fn session_attachment_refs_use_the_runtime_wire_contract() {
         let attachments = [super::super::SessionAttachmentRef {
-            resource_id: "resource-1".into(),
+            file_path: "attachments/abc.txt".into(),
+            file_name: "brief.txt".into(),
+            file_type: "file".into(),
         }];
 
         assert_eq!(
             session_attachment_refs(&attachments),
-            vec![json!({"resource_id": "resource-1"})]
+            vec![json!({
+                "file_path": "attachments/abc.txt",
+                "file_name": "brief.txt",
+                "file_type": "file",
+            })]
         );
     }
 

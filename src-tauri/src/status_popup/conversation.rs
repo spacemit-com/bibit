@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 use tauri::{AppHandle, Emitter, State};
@@ -83,6 +83,10 @@ pub enum RuntimeProjectionStatus {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveRuntimeProjection {
+    #[serde(skip)]
+    runtime_id: String,
+    #[serde(skip)]
+    runtime_epoch: String,
     pub run_id: String,
     pub session_id: String,
     pub last_sequence: u64,
@@ -105,9 +109,12 @@ pub struct ConversationSnapshot {
 struct ConversationState {
     cursor: u64,
     selections: HashMap<String, WindowSelection>,
+    selection_requests: HashMap<String, u64>,
     drafts: HashMap<(Option<String>, String), String>,
     active_runs: HashMap<String, ActiveRuntimeProjection>,
     run_origins: HashMap<String, String>,
+    focused_window: Option<String>,
+    deleted_sessions: HashSet<(Option<String>, String)>,
 }
 
 /// 每个窗口各自记住自己选中的会话。
@@ -135,6 +142,17 @@ pub struct ConversationCoordinator {
 }
 
 impl ConversationCoordinator {
+    pub fn record_focus(&self, window: &str) {
+        if matches!(window, "main" | "status-popup" | "voice-overlay") {
+            self.lock_state().focused_window = Some(selection_key(window).to_owned());
+        }
+    }
+
+    pub fn screenshot_selection(&self) -> ConversationSnapshot {
+        let window = self.lock_state().focused_window.clone().unwrap_or_else(|| "main".to_owned());
+        self.state_snapshot_for_window(&window, None, None)
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, ConversationState> {
         self.state
             .lock()
@@ -163,7 +181,7 @@ impl ConversationCoordinator {
         &self,
         origin_window: impl Into<String>,
         session_id: Option<String>,
-    ) -> ConversationEvent {
+    ) -> Option<ConversationEvent> {
         self.select_session_for(origin_window, session_id, None)
     }
 
@@ -172,9 +190,35 @@ impl ConversationCoordinator {
         origin_window: impl Into<String>,
         session_id: Option<String>,
         target_id: Option<String>,
-    ) -> ConversationEvent {
+    ) -> Option<ConversationEvent> {
         let origin_window = origin_window.into();
+        let request = self.begin_selection(&origin_window);
+        self.select_requested_session(origin_window, session_id, target_id, request).ok()
+    }
+
+    pub(crate) fn begin_selection(&self, origin_window: &str) -> u64 {
         let mut state = self.lock_state();
+        let request = state.selection_requests.entry(selection_key(origin_window).to_owned()).or_default();
+        *request = request.checked_add(1).expect("conversation selection request exhausted");
+        *request
+    }
+
+    pub(crate) fn select_requested_session(
+        &self,
+        origin_window: String,
+        session_id: Option<String>,
+        target_id: Option<String>,
+        request: u64,
+    ) -> Result<ConversationEvent, String> {
+        let mut state = self.lock_state();
+        if state.selection_requests.get(selection_key(&origin_window)) != Some(&request) {
+            return Err("会话选择已被新的请求取代".into());
+        }
+        if session_id.as_ref().is_some_and(|id| {
+            state.deleted_sessions.contains(&(target_id.clone(), id.clone()))
+        }) {
+            return Err("会话已删除".into());
+        }
         state.selections.insert(
             selection_key(&origin_window).to_owned(),
             WindowSelection {
@@ -183,12 +227,12 @@ impl ConversationCoordinator {
             },
         );
         let cursor = Self::advance_cursor(&mut state);
-        ConversationEvent::Selected {
+        Ok(ConversationEvent::Selected {
             cursor,
             origin_window,
             session_id,
             target_id,
-        }
+        })
     }
 
     pub fn update_draft(
@@ -209,9 +253,12 @@ impl ConversationCoordinator {
     ) -> ConversationEvent {
         let mut state = self.lock_state();
         let session_id = session_id.into();
-        state
-            .drafts
-            .insert((target_id.clone(), session_id.clone()), draft.clone());
+        let draft = if state.deleted_sessions.contains(&(target_id.clone(), session_id.clone())) {
+            String::new()
+        } else {
+            state.drafts.insert((target_id.clone(), session_id.clone()), draft.clone());
+            draft
+        };
         let cursor = Self::advance_cursor(&mut state);
         ConversationEvent::DraftChanged {
             cursor,
@@ -219,6 +266,45 @@ impl ConversationCoordinator {
             session_id,
             draft,
             target_id,
+        }
+    }
+
+    pub fn session_is_deleted(&self, session_id: &str, target_id: Option<&str>) -> bool {
+        self.lock_state()
+            .deleted_sessions
+            .contains(&(target_id.map(str::to_owned), session_id.to_owned()))
+    }
+
+    /// 删除成功后立即剪断原生选择，避免前端事件尚未到达时又用旧 ID 发起截图。
+    pub fn session_deleted(
+        &self,
+        session_id: &str,
+        target_id: Option<&str>,
+        runtime_id: &str,
+        runtime_epoch: &str,
+    ) {
+        let mut state = self.lock_state();
+        // Session ID 不复用；保留失效标记，拒绝删除后才到达的 IPC 回写。
+        state
+            .deleted_sessions
+            .insert((target_id.map(str::to_owned), session_id.to_owned()));
+        let matches_target =
+            |candidate: Option<&str>| target_id.is_none_or(|target| candidate == Some(target));
+        for selection in state.selections.values_mut() {
+            if selection.session_id.as_deref() == Some(session_id)
+                && matches_target(selection.target_id.as_deref())
+            {
+                selection.session_id = None;
+            }
+        }
+        state.drafts.retain(|(draft_target, draft_session), _| {
+            draft_session != session_id || !matches_target(draft_target.as_deref())
+        });
+        if state.active_runs.get(session_id).is_some_and(|active| {
+            active.runtime_id == runtime_id && active.runtime_epoch == runtime_epoch
+        }) {
+            let active = state.active_runs.remove(session_id).unwrap();
+            state.run_origins.remove(&active.run_id);
         }
     }
 
@@ -287,6 +373,8 @@ impl ConversationCoordinator {
                     state.active_runs.insert(
                         session_id.clone(),
                         ActiveRuntimeProjection {
+                            runtime_id: event.runtime_id.clone(),
+                            runtime_epoch: event.runtime_epoch.clone(),
                             run_id: run_id.to_owned(),
                             session_id: session_id.clone(),
                             last_sequence: sequence,
@@ -565,6 +653,8 @@ pub async fn conversation_select_session(
     manager: State<'_, Arc<crate::runtime::manager::RuntimeManager>>,
     expected_target_id: Option<String>,
 ) -> Result<(), String> {
+    // Runtime 检查可能挂起；只允许同一选择域内最后进入的请求写入。
+    let request = coordinator.begin_selection(&origin_window);
     if let Some(target) = expected_target_id.as_deref() {
         let gateway = manager
             .active_gateway()
@@ -574,7 +664,8 @@ pub async fn conversation_select_session(
             return Err("Runtime 目标已改变".into());
         }
     }
-    let event = coordinator.select_session_for(origin_window, session_id, expected_target_id);
+    let event =
+        coordinator.select_requested_session(origin_window, session_id, expected_target_id, request)?;
     emit_event(&app, &event)
 }
 
@@ -641,170 +732,4 @@ pub async fn conversation_delete_message(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[cfg(feature = "demo-runtime")]
-    use crate::demo_runtime::DemoRuntimeEvent;
-
-    #[test]
-    fn session_selection_keeps_runtime_target_identity() {
-        let coordinator = ConversationCoordinator::default();
-        let event =
-            coordinator.select_session_for("main", Some("same-id".into()), Some("target-a".into()));
-        assert_eq!(serde_json::to_value(event).unwrap()["targetId"], "target-a");
-        let snapshot = coordinator.state_snapshot();
-        assert_eq!(snapshot.target_id.as_deref(), Some("target-a"));
-        coordinator.select_session_for("main", Some("same-id".into()), Some("target-b".into()));
-        assert_eq!(
-            coordinator.state_snapshot().target_id.as_deref(),
-            Some("target-b")
-        );
-        coordinator.select_session("main", Some("hermes-id".into()));
-        assert!(coordinator.state_snapshot().target_id.is_none());
-    }
-
-    #[test]
-    fn coordinator_cursor_is_monotonic_and_drafts_are_per_session() {
-        let coordinator = ConversationCoordinator::default();
-        let first = coordinator.select_session("main", Some("thread-1".into()));
-        let second = coordinator.update_draft("status-popup", "thread-1", "草稿".into());
-
-        assert!(second.cursor() > first.cursor());
-        let snapshot = coordinator.state_snapshot();
-        assert_eq!(snapshot.selected_session_id.as_deref(), Some("thread-1"));
-        assert_eq!(
-            snapshot.drafts.get("thread-1").map(String::as_str),
-            Some("草稿")
-        );
-    }
-
-    #[test]
-    fn runtime_drafts_are_isolated_by_target() {
-        let coordinator = ConversationCoordinator::default();
-        coordinator.select_session_for("main", Some("same-id".into()), Some("target-a".into()));
-        coordinator.update_draft_for(
-            "voice-overlay",
-            "same-id",
-            "目标 A".into(),
-            Some("target-a".into()),
-        );
-        coordinator.update_draft_for(
-            "voice-overlay",
-            "same-id",
-            "目标 B".into(),
-            Some("target-b".into()),
-        );
-
-        let target_a =
-            coordinator.state_snapshot_for_window("main", Some("same-id"), Some("target-a"));
-        let target_b =
-            coordinator.state_snapshot_for_window("main", Some("same-id"), Some("target-b"));
-        assert_eq!(target_a.selected_session_id.as_deref(), Some("same-id"));
-        assert_eq!(
-            target_a.drafts.get("same-id").map(String::as_str),
-            Some("目标 A")
-        );
-        assert!(target_b.selected_session_id.is_none());
-        assert_eq!(
-            target_b.drafts.get("same-id").map(String::as_str),
-            Some("目标 B")
-        );
-    }
-
-    #[test]
-    fn overlay_selection_does_not_move_the_main_window() {
-        let coordinator = ConversationCoordinator::default();
-        coordinator.select_session("main", Some("main-thread".into()));
-        coordinator.select_session_for(
-            "voice-overlay",
-            Some("voice-thread".into()),
-            Some("target-a".into()),
-        );
-
-        let main = coordinator.state_snapshot_for_window("main", None, None);
-        assert_eq!(main.selected_session_id.as_deref(), Some("main-thread"));
-        assert!(main.target_id.is_none());
-
-        let overlay = coordinator.state_snapshot_for_window("voice-overlay", None, None);
-        assert_eq!(
-            overlay.selected_session_id.as_deref(),
-            Some("voice-thread")
-        );
-        assert_eq!(overlay.target_id.as_deref(), Some("target-a"));
-
-        // 托盘弹窗是主窗口的迷你视图，仍然跟随主窗口那一份选中。
-        let popup = coordinator.state_snapshot_for_window("status-popup", None, None);
-        assert_eq!(popup.selected_session_id.as_deref(), Some("main-thread"));
-    }
-
-    #[cfg(feature = "demo-runtime")]
-    #[test]
-    fn demo_assistant_message_uses_run_id_and_user_parent() {
-        let message = demo_assistant_message("thread-1", "run-1", "user-1", "完成", 123);
-
-        assert_eq!(message["id"], "run-1");
-        assert_eq!(message["thread_id"], "thread-1");
-        assert_eq!(message["metadata"]["parentId"], "user-1");
-    }
-
-    #[test]
-    fn conversation_events_serialize_camel_case_fields() {
-        let coordinator = ConversationCoordinator::default();
-        let event = coordinator.select_session("status-popup", Some("thread-1".into()));
-        let value = serde_json::to_value(event).unwrap();
-
-        assert_eq!(value["type"], "conversation.selected");
-        assert_eq!(value["originWindow"], "status-popup");
-        assert_eq!(value["sessionId"], "thread-1");
-        assert!(value.get("origin_window").is_none());
-    }
-
-    #[cfg(feature = "demo-runtime")]
-    #[test]
-    fn runtime_projection_accepts_ordered_events_and_drops_terminal_state() {
-        let coordinator = ConversationCoordinator::default();
-        let started = DemoRuntimeEvent::RunStarted {
-            run_id: "run-1".into(),
-            session_id: "thread-1".into(),
-            sequence: 0,
-        };
-        let delta = DemoRuntimeEvent::MessageDelta {
-            run_id: "run-1".into(),
-            session_id: "thread-1".into(),
-            sequence: 1,
-            delta: "你好".into(),
-        };
-
-        assert!(coordinator.apply_runtime_event("main", started).is_some());
-        assert!(coordinator
-            .apply_runtime_event("main", delta.clone())
-            .is_some());
-        assert!(coordinator.apply_runtime_event("main", delta).is_none());
-
-        let active = coordinator
-            .state_snapshot_for_window("main", Some("thread-1"), None)
-            .active_run
-            .unwrap();
-        assert_eq!(active.content, "你好");
-        assert_eq!(active.last_sequence, 1);
-        assert_eq!(
-            coordinator.active_run_id("thread-1").as_deref(),
-            Some("run-1")
-        );
-
-        let completed = DemoRuntimeEvent::MessageCompleted {
-            run_id: "run-1".into(),
-            session_id: "thread-1".into(),
-            sequence: 2,
-            content: "你好".into(),
-        };
-        assert!(coordinator
-            .apply_runtime_event("main", completed.clone())
-            .is_some());
-        assert!(coordinator.apply_runtime_event("main", completed).is_none());
-        assert!(coordinator
-            .state_snapshot_for_window("main", Some("thread-1"), None)
-            .active_run
-            .is_none());
-    }
-}
+mod tests;

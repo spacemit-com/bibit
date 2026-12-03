@@ -973,8 +973,11 @@ mod tests {
 pub struct RuntimeAgent {
     pub id: String,
     pub name: String,
-    #[serde(default, alias = "zh_name")]
+    /// Runtime 当前使用 `name_zh`；同时兼容旧版 `zh_name` 和宿主的 camelCase 字段。
+    #[serde(default, alias = "zh_name", alias = "name_zh", alias = "nameZh")]
     pub zh_name: String,
+    #[serde(default, alias = "name_en", alias = "nameEn", alias = "en_name")]
+    pub en_name: String,
     /// `system` 表示随 Runtime 发布的内置助手，`user` 表示用户自建。
     #[serde(default)]
     pub origin: String,
@@ -1033,6 +1036,28 @@ mod session_management_tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn runtime_agent_display_names_accept_current_and_legacy_fields() {
+        for (zh_key, en_key) in [
+            ("name_zh", "name_en"),
+            ("zh_name", "en_name"),
+            ("zhName", "enName"),
+        ] {
+            let mut payload = serde_json::json!({
+                "id": "edge-id",
+                "origin": "system",
+                "name": "BibitEdgeAssistant",
+                "available": true
+            });
+            payload[zh_key] = serde_json::json!("Bibit端侧智能助手");
+            payload[en_key] = serde_json::json!("Bibit Edge Assistant");
+            let agent: RuntimeAgent = serde_json::from_value(payload).unwrap();
+            let value = serde_json::to_value(agent).unwrap();
+            assert_eq!(value["zhName"], "Bibit端侧智能助手");
+            assert_eq!(value["enName"], "Bibit Edge Assistant");
+        }
     }
 
     #[test]
@@ -1125,6 +1150,12 @@ pub struct SessionHistoryResult {
     pub run_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileRequestKind {
+    FileSummary,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionSubmitRequest {
@@ -1136,6 +1167,8 @@ pub struct SessionSubmitRequest {
     pub skill_ids: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<SessionAttachmentRef>,
+    #[serde(default)]
+    pub request_kind: Option<FileRequestKind>,
 }
 impl SessionSubmitRequest {
     pub fn validate(&self) -> Result<(), RuntimeError> {
@@ -1156,9 +1189,9 @@ impl SessionSubmitRequest {
         }
         for attachment in &self.attachments {
             validate_non_empty(
-                &attachment.resource_id,
+                &attachment.file_path,
                 RuntimeErrorCode::RunFailed,
-                "resourceId",
+                "filePath",
             )?;
         }
         Ok(())
@@ -1168,19 +1201,27 @@ impl SessionSubmitRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionAttachmentRef {
-    pub resource_id: String,
+    #[serde(alias = "file_path")]
+    pub file_path: String,
+    #[serde(default, alias = "file_name")]
+    pub file_name: String,
+    /// Runtime 侧的模型提示用类型：image / video / file / directory。
+    #[serde(default, alias = "file_type")]
+    pub file_type: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionAttachment {
-    #[serde(alias = "resource_id")]
-    pub resource_id: String,
-    pub name: String,
-    pub size: u64,
-    #[serde(alias = "mime_type")]
-    pub mime_type: String,
-    pub url: String,
+    #[serde(alias = "file_path")]
+    pub file_path: String,
+    #[serde(alias = "file_name")]
+    pub file_name: String,
+    #[serde(alias = "file_type")]
+    pub file_type: String,
+    /// Runtime 为单文件派生，目录上传没有预览。
+    #[serde(default, alias = "preview_url")]
+    pub preview_url: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -1,0 +1,56 @@
+{
+  "format": 1,
+  "source": {
+    "project": "bianbu-agent-runtime",
+    "commit": "dd8ef9273c36b70a64ec99d57372b58cfeab6a88",
+    "release": "0.1.223",
+    "path": "tests/fixtures/error-contract"
+  },
+  "fixtures": [
+    {
+      "name": "empty-message-exception.json",
+      "sha256": "d424eb0978f9ca7a734ad2c6c9e72eacac79e5e1b8f20914e3231d3217897a8e",
+      "bytes": 321
+    },
+    {
+      "name": "mid-run-diagnostic.json",
+      "sha256": "c92e9ef14f1aedf22c2ea69cd697be2c60394e9cc1d8fb17be94fc306ca9b17d",
+      "bytes": 574
+    },
+    {
+      "name": "network-policy-blocked.json",
+      "sha256": "8a3875410f5a78cc72e13b9c9543ac4994fc87162f1b7ea4d150d0a24119b861",
+      "bytes": 827
+    },
+    {
+      "name": "provider-connection-failed.json",
+      "sha256": "0de405b45d91da6eaee77c00e7502e58b5b2ed5fd084ccebfff11ed17ea52234",
+      "bytes": 671
+    },
+    {
+      "name": "provider-timeout.json",
+      "sha256": "3be8cf09f9df57dea4ee0e965b6a2d0153eaf5febff7451c56d9e2a366124812",
+      "bytes": 700
+    },
+    {
+      "name": "security-degraded.json",
+      "sha256": "760a4dc76b6638af849946ae07556a71b06a03f2d791428fcc18385f35226370",
+      "bytes": 654
+    },
+    {
+      "name": "security-denied.json",
+      "sha256": "f8bc3df319b9cc1b16a822420ab1d1604e79ac14b1e50eaa36a0ff213661e91c",
+      "bytes": 676
+    },
+    {
+      "name": "skill-unavailable.json",
+      "sha256": "f0298040b08c0553c94c171af25a76c95499f7d0997d4a464ca4d361bf4f8311",
+      "bytes": 424
+    },
+    {
+      "name": "worker-rpc-interrupted.json",
+      "sha256": "ccb1358687ab11620099c8ccf389c7aa1a10253d73a25609063a566d836a1ef2",
+      "bytes": 379
+    }
+  ]
+}

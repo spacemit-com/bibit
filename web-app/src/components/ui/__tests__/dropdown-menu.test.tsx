@@ -131,6 +131,32 @@ describe('DropdownMenu Components', () => {
       })
     })
 
+    it('avoids compositor entry animations (WebKitGTK 2.54.1 progress rewind workaround)', async () => {
+      const user = userEvent.setup()
+
+      render(
+        <DropdownMenu>
+          <DropdownMenuTrigger>Open</DropdownMenuTrigger>
+          <DropdownMenuContent>
+            <DropdownMenuItem>Item</DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )
+
+      await user.click(screen.getByRole('button'))
+
+      await waitFor(() => {
+        const content = document.querySelector('[data-slot="dropdown-menu-content"]')
+        expect(content).toBeInTheDocument()
+        // 入场/退场动画在 2.54.1 的 Skia 合成器上会回退进度，面板接近展开完时闪一下；
+        // 见 dropdown-menu.tsx 顶部注释。基础样式必须保留。
+        expect(content!.className).not.toMatch(
+          /animate-in|animate-out|zoom-in|zoom-out|slide-in|fade-in|fade-out/
+        )
+        expect(content).toHaveClass('bg-popover')
+      })
+    })
+
     it('applies custom className', async () => {
       const user = userEvent.setup()
       

@@ -30,7 +30,7 @@
           "bibit-filesearch-plugin",
           "bibit-agenthub-plugin",
           "bibit-memory-plugin",
-          "bianbu-agent-runtime",
+          "bianbu-agent-runtime (>= 0.1.200)",
           "libgtk-layer-shell0",
           "libegl1",
           "libgles2",

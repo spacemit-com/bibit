@@ -1,0 +1,40 @@
+{
+  "name": "reject-interaction-invalid-operation",
+  "expect": "reject",
+  "note": "Interaction operations must contain a dot and use the gateway alphabet.",
+  "manifest": {
+    "manifestSchemaVersion": 1,
+    "sdkApiVersion": 1,
+    "id": "conformance",
+    "version": "0.1.0",
+    "owner": "platform-team",
+    "display": {
+      "titleKey": "conformance:title",
+      "fallbackTitle": "Conformance",
+      "iconKey": "feature"
+    },
+    "targets": [
+      "desktop"
+    ],
+    "requiredHostCapabilities": [
+      "host:actions",
+      "service:store"
+    ],
+    "contributions": {
+      "pages": [],
+      "settings": [],
+      "conversation": [],
+      "interactions": [
+        {
+          "id": "pending-approvals",
+          "serviceId": "store",
+          "listOperationId": "interactions/list",
+          "respondOperationId": "interactions.respond"
+        }
+      ],
+      "locales": [
+        "en"
+      ]
+    }
+  }
+}

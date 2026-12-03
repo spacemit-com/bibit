@@ -4,6 +4,7 @@ import type {
   FeaturePageNavigationV1,
   FeatureSettingsNavigationV1,
 } from './navigation'
+import { isSameOperation } from './operation-id'
 
 export const FEATURE_MANIFEST_SCHEMA_VERSION = 1 as const
 export const FEATURE_SDK_API_VERSION = 1 as const
@@ -15,6 +16,28 @@ export const FEATURE_SURFACES = ['main'] as const
 // validate and then silently render nothing. Add a kind only together with its
 // host renderer and an element-tag assertion in the trusted plugin loader.
 export const FEATURE_CONVERSATION_KINDS = ['permission-presenter'] as const
+
+/**
+ * A single Feature may declare a bounded number of host interaction channels.
+ * Each channel costs the host two background operations per poll, so the cap is
+ * part of the contract rather than an implementation detail.
+ */
+export const MAX_FEATURE_INTERACTIONS = 8 as const
+
+/**
+ * Business operation ids are forwarded to the external-service gateway, so the
+ * manifest pins the same shape as `feature_capabilities::valid_operation` in
+ * the native host: one ASCII alphanumeric leading byte, at least one `.`, and
+ * only alphanumerics, `.`, `_` or `-`, up to 128 bytes.
+ */
+export const FEATURE_INTERACTION_OPERATION_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z0-9._-]*$/
+
+export const isValidFeatureInteractionOperation = (
+  operationId: string
+): boolean =>
+  operationId.length <= 128 &&
+  FEATURE_INTERACTION_OPERATION_PATTERN.test(operationId)
 
 export type FeatureTarget = (typeof FEATURE_TARGETS)[number]
 export type FeatureSurface = (typeof FEATURE_SURFACES)[number]
@@ -58,10 +81,27 @@ export interface FeatureConversationContributionV1 {
   order?: number
 }
 
+/**
+ * A host interaction channel. The host polls `listOperationId` on
+ * `service:<serviceId>` and answers through `respondOperationId`, reusing the
+ * existing external-service gateway instead of adding a second transport.
+ *
+ * Declaring a service here never grants access on its own: the contribution
+ * must also request `host:actions` and `service:<serviceId>`, and the existing
+ * capability gateway still decides whether the grant is live.
+ */
+export interface FeatureInteractionContributionV1 {
+  id: string
+  serviceId: string
+  listOperationId: string
+  respondOperationId: string
+}
+
 export interface FeatureContributionsV1 {
   pages: FeaturePageContributionV1[]
   settings: FeatureSettingsContributionV1[]
   conversation: FeatureConversationContributionV1[]
+  interactions?: FeatureInteractionContributionV1[]
   locales: string[]
 }
 
@@ -78,7 +118,13 @@ export interface FeatureManifestV1 {
 }
 
 export interface FeatureManifestSemanticIssue {
-  code: 'duplicate-contribution-id' | 'overlapping-contribution-path'
+  code:
+    | 'duplicate-contribution-id'
+    | 'overlapping-contribution-path'
+    | 'too-many-interactions'
+    | 'missing-interaction-capability'
+    | 'invalid-interaction-operation'
+    | 'duplicate-interaction-operation'
   path: string
   message: string
 }
@@ -127,10 +173,12 @@ export const validateFeatureManifestSemantics = (
 ): FeatureManifestSemanticIssue[] => {
   const issues: FeatureManifestSemanticIssue[] = []
   const contributionIds = new Set<string>()
-  const contributions = [
+  const interactions = manifest.contributions.interactions ?? []
+  const contributions: Array<{ id: string }> = [
     ...manifest.contributions.pages,
     ...manifest.contributions.settings,
     ...manifest.contributions.conversation,
+    ...interactions,
   ]
 
   for (const contribution of contributions) {
@@ -142,6 +190,53 @@ export const validateFeatureManifestSemantics = (
       })
     }
     contributionIds.add(contribution.id)
+  }
+
+  if (interactions.length > MAX_FEATURE_INTERACTIONS) {
+    issues.push({
+      code: 'too-many-interactions',
+      path: 'contributions.interactions',
+      message: `at most ${MAX_FEATURE_INTERACTIONS} interactions are allowed`,
+    })
+  }
+
+  const declaredCapabilities = new Set(manifest.requiredHostCapabilities)
+  for (const [index, interaction] of interactions.entries()) {
+    const path = `contributions.interactions[${index}]`
+    if (
+      !declaredCapabilities.has('host:actions') ||
+      !declaredCapabilities.has(`service:${interaction.serviceId}`)
+    ) {
+      issues.push({
+        code: 'missing-interaction-capability',
+        path,
+        message: `interaction ${interaction.id} requires host:actions and service:${interaction.serviceId}`,
+      })
+    }
+    const listValid = isValidFeatureInteractionOperation(
+      interaction.listOperationId
+    )
+    const respondValid = isValidFeatureInteractionOperation(
+      interaction.respondOperationId
+    )
+    if (!listValid || !respondValid) {
+      issues.push({
+        code: 'invalid-interaction-operation',
+        path: `${path}.listOperationId`,
+        message: `invalid interaction operation for ${interaction.id}`,
+      })
+    } else if (
+      isSameOperation(
+        interaction.listOperationId,
+        interaction.respondOperationId
+      )
+    ) {
+      issues.push({
+        code: 'duplicate-interaction-operation',
+        path: `${path}.respondOperationId`,
+        message: `interaction ${interaction.id} reuses its list operation for respond`,
+      })
+    }
   }
 
   issues.push(

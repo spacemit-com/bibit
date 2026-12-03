@@ -62,6 +62,18 @@ describe('status popup controls', () => {
     }))
   })
 
+  it.each([
+    ['status-popup', 'Hide quick chat'],
+    ['voice-overlay', 'Close input popup'],
+  ])('omits the window pin toggle on %s', (surface, closeLabel) => {
+    h.surface = surface
+    render(<StatusPopupHeader />)
+
+    expect(screen.queryByRole('button', { name: /^(pin window|unpin)$/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Open main window' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: closeLabel })).toBeInTheDocument()
+  })
+
   it('shows runtime activity and exposes main-window and hide actions', async () => {
     render(<StatusPopupHeader />)
     expect(screen.getByText('Running')).toBeInTheDocument()
@@ -232,18 +244,20 @@ it('switching to main folds overlay only after handoff acknowledgement', async (
   expect(calls.indexOf('hide_voice_overlay')).toBeGreaterThan(calls.indexOf('open_main_window'))
 })
 
-it('录音中新对话先取消录音，防止迟到转写进入上次会话', async () => {
+it('录音态残留时新对话只清交流，不再调用已下线的语音取消 IPC', async () => {
   h.surface = 'voice-overlay'
   h.invoke.mockClear()
   useRuntimeStore.setState(state => ({ capabilities: { ...state.capabilities, sessionEvents: true } }))
   useThreads.setState({ currentThreadId: 'thread-1', currentThreadTargetId: 'target-a' })
   useOverlayConversationStore.setState({ handingOff: 0 })
+  // 升级前残留的语音态（已没有任何事件桥会再产生它）。
   useVoiceInputStore.setState({ phase: 'listening', pending: [] })
   render(<StatusPopupHeader />)
   fireEvent.click(screen.getByRole('button', { name: 'New Conversation' }))
   await waitFor(() => expect(useThreads.getState().currentThreadId).toBeUndefined())
-  expect(h.invoke).toHaveBeenCalledWith('voice_tool_cancel_current')
-  expect(useVoiceInputStore.getState().phase).toBe('idle')
+  // 原生侧已移除 voice_tool_* 注册，这里不能再发取消命令。
+  const commands = h.invoke.mock.calls.map(([name]) => String(name))
+  expect(commands.some(name => name.startsWith('voice_tool_'))).toBe(false)
 })
 
 it.each(['草稿', '附件'])('等待主窗确认时更新%s，不收起尚未交接的新输入', async (kind) => {

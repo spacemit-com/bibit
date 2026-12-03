@@ -17,6 +17,10 @@ const PLUGIN_SCHEMA_VERSION: u8 = 1;
 const REGISTRY_VERSION: u8 = 2;
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILE_COUNT: usize = 1024;
+/// Mirror of `MAX_FEATURE_INTERACTIONS` in
+/// `packages/feature-contracts/src/manifest.ts` and `maxItems` in the Manifest
+/// schema. Each channel costs the host one background poll per interval.
+const MAX_INTERACTIONS: usize = 8;
 const SYSTEM_PLUGIN_DIR: &str = "/usr/lib/bibit/plugins";
 
 #[derive(Debug, thiserror::Error)]
@@ -552,6 +556,8 @@ struct FeatureContributions {
     pages: Vec<RoutedContribution>,
     settings: Vec<RoutedContribution>,
     conversation: Vec<ConversationContribution>,
+    #[serde(default)]
+    interactions: Vec<InteractionContribution>,
     locales: Vec<String>,
 }
 
@@ -571,6 +577,15 @@ struct ConversationContribution {
     kind: String,
     surfaces: Vec<String>,
     order: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InteractionContribution {
+    id: String,
+    service_id: String,
+    list_operation_id: String,
+    respond_operation_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -799,6 +814,46 @@ fn validate_feature_manifest(value: &Value) -> Result<(String, String), TrustedP
             || !validate_order(contribution.order)
         {
             return Err(invalid_manifest("invalid conversation contribution"));
+        }
+    }
+    // Host interactions reuse the external-service gateway: the manifest only
+    // names which service and operations to drive. Declaring the service never
+    // grants it, so each channel must also request `host:actions` and its own
+    // `service:<serviceId>`; the capability gateway still authorizes the grant.
+    if manifest.contributions.interactions.len() > MAX_INTERACTIONS {
+        return Err(invalid_manifest("too many interaction contributions"));
+    }
+    for contribution in &manifest.contributions.interactions {
+        safe_identifier(&contribution.id, "interaction contribution id")?;
+        safe_identifier(&contribution.service_id, "interaction service id")?;
+        if !contribution_ids.insert(&contribution.id) {
+            return Err(invalid_manifest("duplicate contribution id"));
+        }
+        if !crate::feature_capabilities::valid_operation(&contribution.list_operation_id)
+            || !crate::feature_capabilities::valid_operation(&contribution.respond_operation_id)
+        {
+            return Err(invalid_manifest("invalid interaction operation"));
+        }
+        if crate::feature_capabilities::canonical_operation(&contribution.list_operation_id)
+            == crate::feature_capabilities::canonical_operation(&contribution.respond_operation_id)
+        {
+            return Err(invalid_manifest(
+                "interaction list and respond operations must differ",
+            ));
+        }
+        let service_capability = format!("service:{}", contribution.service_id);
+        if !manifest
+            .required_host_capabilities
+            .iter()
+            .any(|value| value.as_str() == "host:actions")
+            || !manifest
+                .required_host_capabilities
+                .iter()
+                .any(|value| value.as_str() == service_capability.as_str())
+        {
+            return Err(invalid_manifest(
+                "interaction contribution requires host:actions and its service capability",
+            ));
         }
     }
     if manifest.contributions.locales.is_empty()
@@ -1994,6 +2049,54 @@ fn system_plugin_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(SYSTEM_PLUGIN_DIR))
 }
 
+/// 安装插件时文件选择器的默认目录。
+///
+/// 系统插件目录（Debian 包放置 `.bibit-plugin.tgz` 的位置）存在时优先用它，
+/// 不存在时退回用户主目录，避免选择器打开一个不存在的路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBundleDirectory {
+    /// 系统插件目录，仅当它确实是目录时才给出。
+    pub system_dir: Option<String>,
+    /// 已确认仍存在的上次选包目录。
+    pub remembered_dir: Option<String>,
+    /// 当前用户主目录，作为系统插件目录缺失时的兜底。
+    pub home_dir: Option<String>,
+}
+
+fn resolve_bundle_directory(
+    system_dir: &Path,
+    home_dir: Option<&Path>,
+    remembered_dir: Option<&Path>,
+) -> PluginBundleDirectory {
+    let system_dir = if system_dir.is_dir() {
+        Some(system_dir.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    PluginBundleDirectory {
+        system_dir,
+        remembered_dir: remembered_dir
+            .filter(|path| path.is_absolute() && path.is_dir())
+            .map(|path| path.to_string_lossy().into_owned()),
+        home_dir: home_dir.map(|path| path.to_string_lossy().into_owned()),
+    }
+}
+
+/// 返回安装插件时选择器应默认打开的目录。仅读取路径，不触碰插件注册表。
+#[tauri::command]
+pub fn trusted_plugin_bundle_directory<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    remembered_dir: Option<String>,
+) -> PluginBundleDirectory {
+    let home_dir = app.path().home_dir().ok();
+    resolve_bundle_directory(
+        &system_plugin_dir(),
+        home_dir.as_deref(),
+        remembered_dir.as_deref().map(Path::new),
+    )
+}
+
 /// 系统插件安装缓存：`<data>/plugins/system-installed.json`。
 ///
 /// 启动时 `sync_system_plugins` 会把系统目录里每个 `.bibit-plugin.tgz` 都解包、验签、
@@ -2539,6 +2642,90 @@ mod tests {
                 "conformance case {name}: expected {expected}"
             );
         }
+    }
+
+    fn interactions_manifest() -> Value {
+        let mut manifest = valid_feature_manifest("interactions");
+        manifest["requiredHostCapabilities"] = serde_json::json!(["host:actions", "service:store"]);
+        manifest["contributions"]["interactions"] = serde_json::json!([{
+            "id": "pending-approvals",
+            "serviceId": "store",
+            "listOperationId": "interactions.list",
+            "respondOperationId": "interactions.respond"
+        }]);
+        manifest
+    }
+
+    #[test]
+    fn accepts_host_interaction_contributions_and_legacy_manifests() {
+        assert!(validate_feature_manifest(&interactions_manifest()).is_ok());
+        // A manifest written before `interactions` existed must keep loading.
+        assert!(validate_feature_manifest(&valid_feature_manifest("legacy")).is_ok());
+    }
+
+    #[test]
+    fn rejects_host_interaction_without_declared_capabilities() {
+        let mut missing_service = interactions_manifest();
+        missing_service["requiredHostCapabilities"] = serde_json::json!(["host:actions"]);
+        assert!(validate_feature_manifest(&missing_service).is_err());
+
+        let mut missing_actions = interactions_manifest();
+        missing_actions["requiredHostCapabilities"] = serde_json::json!(["service:store"]);
+        assert!(validate_feature_manifest(&missing_actions).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_host_interaction_operations() {
+        let mut invalid = interactions_manifest();
+        invalid["contributions"]["interactions"][0]["listOperationId"] =
+            serde_json::json!("interactions/list");
+        assert!(validate_feature_manifest(&invalid).is_err());
+
+        let mut alias = interactions_manifest();
+        alias["contributions"]["interactions"][0]["respondOperationId"] =
+            serde_json::json!("interactions.list.v1");
+        assert!(validate_feature_manifest(&alias).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_host_interaction_ids_across_contributions() {
+        let mut manifest = interactions_manifest();
+        manifest["contributions"]["pages"] = serde_json::json!([{
+            "id": "pending-approvals",
+            "path": "",
+            "surfaces": ["main"]
+        }]);
+        assert!(validate_feature_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn rejects_more_than_the_host_interaction_limit() {
+        let mut manifest = valid_feature_manifest("too-many-interactions");
+        manifest["requiredHostCapabilities"] = serde_json::json!(["host:actions", "service:store"]);
+        let interactions = (0..=MAX_INTERACTIONS)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("interaction-{index}"),
+                    "serviceId": "store",
+                    "listOperationId": format!("interactions.list{index}"),
+                    "respondOperationId": format!("interactions.respond{index}")
+                })
+            })
+            .collect::<Vec<_>>();
+        manifest["contributions"]["interactions"] = Value::Array(interactions);
+        assert!(validate_feature_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_or_malformed_host_interaction_fields() {
+        let mut unknown_field = interactions_manifest();
+        unknown_field["contributions"]["interactions"][0]["surfaces"] = serde_json::json!(["main"]);
+        assert!(validate_feature_manifest(&unknown_field).is_err());
+
+        let mut invalid_service = interactions_manifest();
+        invalid_service["contributions"]["interactions"][0]["serviceId"] =
+            serde_json::json!("Store");
+        assert!(validate_feature_manifest(&invalid_service).is_err());
     }
 
     #[test]
@@ -4013,5 +4200,69 @@ mod tests {
         assert_eq!(registry["current"]["agent-hub"], "0.1.0");
         let active = list_active_plugins(&data_root, &trust_store).unwrap();
         assert_eq!(active.plugins[0].version, "0.1.0");
+    }
+
+    #[test]
+    fn bundle_directory_prefers_an_existing_system_plugin_dir() {
+        let root = TempDir::new().unwrap();
+        let system_dir = root.path().join("system-plugins");
+        let home_dir = root.path().join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+
+        // 系统插件目录还没准备好（例如 AppImage / 开发环境）时，只给主目录兜底
+        let missing = resolve_bundle_directory(&system_dir, Some(&home_dir), None);
+        assert_eq!(missing.system_dir, None);
+        assert_eq!(
+            missing.home_dir.as_deref(),
+            Some(home_dir.to_string_lossy().as_ref())
+        );
+
+        fs::create_dir_all(&system_dir).unwrap();
+        let present = resolve_bundle_directory(&system_dir, Some(&home_dir), None);
+        assert_eq!(
+            present.system_dir.as_deref(),
+            Some(system_dir.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn bundle_directory_ignores_a_non_directory_system_path() {
+        let root = TempDir::new().unwrap();
+        let system_path = root.path().join("system-plugins");
+        fs::write(&system_path, b"not a directory").unwrap();
+
+        let resolved = resolve_bundle_directory(&system_path, None, None);
+        assert_eq!(resolved.system_dir, None);
+        assert_eq!(resolved.home_dir, None);
+    }
+
+    #[test]
+    fn bundle_directory_validates_the_remembered_directory() {
+        let root = TempDir::new().unwrap();
+        let system_dir = root.path().join("missing-system");
+        let remembered_dir = root.path().join("bundles");
+        fs::create_dir_all(&remembered_dir).unwrap();
+
+        let present = resolve_bundle_directory(&system_dir, None, Some(&remembered_dir));
+        assert_eq!(
+            present.remembered_dir.as_deref(),
+            Some(remembered_dir.to_string_lossy().as_ref())
+        );
+
+        let missing = root.path().join("missing-bundles");
+        assert_eq!(
+            resolve_bundle_directory(&system_dir, None, Some(&missing)).remembered_dir,
+            None
+        );
+        let file = root.path().join("bundle.tgz");
+        fs::write(&file, b"bundle").unwrap();
+        assert_eq!(
+            resolve_bundle_directory(&system_dir, None, Some(&file)).remembered_dir,
+            None
+        );
+        assert_eq!(
+            resolve_bundle_directory(&system_dir, None, Some(Path::new("."))).remembered_dir,
+            None
+        );
     }
 }

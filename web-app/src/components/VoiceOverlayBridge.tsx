@@ -8,6 +8,8 @@ import { useThreads } from '@/hooks/useThreads'
 import { isSessionBusy, useChatSessions } from '@/stores/chat-session-store'
 import { useOverlayConversationStore } from '@/stores/overlay-conversation-store'
 import { defaultModel } from '@/lib/models'
+import type { RuntimeAgent } from '@/lib/runtime-contract'
+import { pickDefaultRuntimeAgent } from '@/lib/runtimeAgentSelection'
 import { cancelCoordinatedSessionRun } from '@/lib/coordinated-stop'
 import { useRuntimeStore } from '@/stores/runtime-store'
 import { useVoiceInputStore } from '@/stores/voice-input-store'
@@ -140,11 +142,11 @@ export function VoiceOverlayBridge() {
       if (!sessionId) {
         let model: ThreadModel
         if (context.targetId) {
-          const agents = await invoke<Array<{ id: string; available: boolean }>>(
-            'runtime_agents_list'
-          )
-          const agent = agents.find((candidate) => candidate.available)
-          if (!agent) throw new Error(t('chat:noAvailableAgent'))
+          const agents = await invoke<RuntimeAgent[]>('runtime_agents_list')
+          const available = agents.filter(candidate => candidate.available)
+          const agent = pickDefaultRuntimeAgent(agents)
+            ?? (available.length === 1 ? available[0] : undefined)
+          if (!agent?.available) throw new Error(t('chat:noAvailableAgent'))
           model = { id: agent.id, provider: 'runtime' }
         } else {
           model = resolveModel()
@@ -222,7 +224,7 @@ export function VoiceOverlayBridge() {
       void context.catch((cause) => {
         if (!disposed && generationRef.current === generation) reportError(cause)
       })
-      useVoiceInputStore.setState({ mode: 'voice', phase: 'listening', error: '', failure: null })
+      useVoiceInputStore.setState({ mode: 'voice', phase: 'listening', error: '', failure: null, recordingSessionId: sessionId })
     }
 
     const unsubscribe = useVoiceInputStore.subscribe((state, previous) => {
@@ -241,6 +243,9 @@ export function VoiceOverlayBridge() {
       const event = typeof payload.event === 'string' ? payload.event : ''
       const sessionId =
         typeof payload.session_id === 'number' ? payload.session_id : null
+      if (typeof payload.voiceInputRevision === 'string' && (sessionId === null || sessionId >= latestSession)) {
+        useVoiceInputStore.setState({ nativeVoiceRevision: payload.voiceInputRevision })
+      }
       const text = typeof payload.text === 'string' ? payload.text.trim() : ''
 
       switch (event) {

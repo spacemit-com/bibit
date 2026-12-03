@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import i18n from '@/i18n/setup'
 import type { UIMessage } from 'ai'
 import {
   extractLatestUserMessage,
@@ -8,7 +9,7 @@ import {
 } from '@/lib/demo-runtime'
 
 describe('demo runtime protocol', () => {
-  it('extracts the latest user text and trims it', () => {
+  it('extracts the latest user prompt and preserves message text verbatim', () => {
     const messages = [
       { id: 'user-1', role: 'user', parts: [{ type: 'text', text: '第一条' }] },
       { id: 'assistant-1', role: 'assistant', parts: [{ type: 'text', text: '回复' }] },
@@ -25,7 +26,7 @@ describe('demo runtime protocol', () => {
     expect(extractLatestUserPrompt(messages)).toBe('你好  BiBit')
     expect(extractLatestUserMessage(messages)).toEqual({
       id: messages[2].id,
-      prompt: '你好  BiBit',
+      prompt: ' 你好  BiBit ',
     })
   })
 
@@ -35,7 +36,8 @@ describe('demo runtime protocol', () => {
       { role: 'user', parts: [{ type: 'text', text: '   ' }] },
     ] as UIMessage[]
 
-    expect(() => extractLatestUserPrompt(messages)).toThrow('消息不能为空')
+    expect(() => extractLatestUserPrompt(messages)).toThrow(i18n.t('chat:messageEmpty'))
+    expect(() => extractLatestUserMessage(messages)).toThrow(i18n.t('chat:messageEmpty'))
   })
 
   it('validates event shape and terminal states', () => {

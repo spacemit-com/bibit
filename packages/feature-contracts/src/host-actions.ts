@@ -9,6 +9,36 @@ export interface FeatureResourceRefV1 {
   id: string
 }
 
+/**
+ * Where the host should take the user, expressed in host terms.
+ *
+ * A Feature names one of its own registered contributions and, optionally, a
+ * location inside it. It never names a Feature id or a raw URL: the host binds
+ * the source Feature from the trusted manifest, so this target can only ever
+ * reach contributions the calling Feature declared itself.
+ */
+export interface FeatureContributionTargetV1 {
+  /**
+   * Which contribution list the id belongs to. The id is unique per Feature
+   * across pages and settings, so the kind is what keeps the destination route
+   * unambiguous.
+   */
+  kind: 'page' | 'settings'
+  /** The `id` of a contribution the calling Feature declared in its manifest. */
+  contributionId: string
+  /**
+   * A location relative to the registered contribution path. Absolute paths,
+   * `..` segments, query/hash/control characters and percent encoding are
+   * rejected; the host composes the route itself.
+   */
+  subpath?: string
+  /**
+   * Search params for the destination route. The host copies and bounds these;
+   * they are never concatenated into a route string by the caller.
+   */
+  search?: Readonly<Record<string, string | readonly string[]>>
+}
+
 export type FeatureHostActionErrorCodeV1 =
   | 'NOT_GRANTED'
   | 'UNSUPPORTED'
@@ -61,6 +91,21 @@ export interface FeatureHostActionRegistryV1 {
       target?: FeatureResourceRefV1
       skills?: FeatureResourceRefV1[]
       prompt?: string
+    }
+  }
+  /**
+   * Take the user to one of the calling Feature's own registered contributions:
+   * a page or settings entry, at an optional relative subpath, with optional
+   * search params.
+   *
+   * The input deliberately carries no Feature id and no URL. The host binds the
+   * source Feature from its trusted manifest and resolves the contribution in
+   * the live registry, so a Feature can neither name another Feature's surface
+   * nor hand the host a route to follow.
+   */
+  'feature.open': {
+    input: {
+      target: FeatureContributionTargetV1
     }
   }
 }

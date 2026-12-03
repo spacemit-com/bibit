@@ -25,7 +25,7 @@ export default function AttachmentIngestionDialog() {
             {t('common:attachmentsIngestion.title')}
             {totalCount > 1 && (
               <span className="text-sm font-normal text-muted-foreground ml-2">
-                ({currentIndex + 1} of {totalCount})
+                {t('common:attachmentsIngestion.progress', { index: currentIndex + 1, total: totalCount })}
               </span>
             )}
           </DialogTitle>

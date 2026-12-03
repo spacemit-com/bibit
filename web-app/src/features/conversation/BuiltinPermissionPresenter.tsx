@@ -3,6 +3,12 @@ import { Button } from '@/components/ui/button'
 import { ShieldAlertIcon } from 'lucide-react'
 import { useTranslation } from '@/i18n/react-i18next-compat'
 
+export const isTimeConfirmation = (request: PermissionPresenterProps['request']) =>
+  request.action.name === 'disable_ntp_and_set_time'
+  && request.actions?.length === 1
+  && request.actions[0].kind === 'system'
+  && request.actions[0].name === 'disable_ntp_and_set_time'
+
 export function BuiltinPermissionPresenter({
   request,
   decide,
@@ -21,6 +27,7 @@ export function BuiltinPermissionPresenter({
   }
   const busy =
     viewState.status === 'submitting' || viewState.status === 'resolved'
+  const timeConfirmation = isTimeConfirmation(request)
 
   // The one card in the trace that is allowed to interrupt. Tool, reasoning and
   // chain-of-thought all report things that already happened and stay visually
@@ -35,8 +42,11 @@ export function BuiltinPermissionPresenter({
     >
       <div className="flex items-center gap-2 text-sm font-medium text-amber-700 dark:text-amber-300">
         <ShieldAlertIcon className="size-4 shrink-0" />
-        <span>{t('tools:toolApproval.needsApproval')}</span>
+        <span>{t(timeConfirmation ? 'tools:timeConfirmation.title' : 'tools:toolApproval.needsApproval')}</span>
       </div>
+      <p className="text-xs text-amber-700/90 dark:text-amber-300/90">
+        {t(timeConfirmation ? 'tools:timeConfirmation.impact' : 'tools:toolApproval.noRollback')}
+      </p>
       <div className="flex flex-wrap gap-2">
         {request.supportedDecisions.includes('allow_once') ? (
           <Button
@@ -46,7 +56,7 @@ export function BuiltinPermissionPresenter({
               void decide({ version: 1, ...identity, decision: 'allow_once' })
             }
           >
-            {t('tools:toolApproval.allowOnce')}
+            {t(timeConfirmation ? 'tools:timeConfirmation.confirm' : 'tools:toolApproval.allowOnce')}
           </Button>
         ) : null}
         {request.supportedDecisions.includes('deny') ? (
@@ -63,7 +73,7 @@ export function BuiltinPermissionPresenter({
               })
             }
           >
-            {t('tools:toolApproval.deny')}
+            {t(timeConfirmation ? 'tools:timeConfirmation.cancel' : 'tools:toolApproval.deny')}
           </Button>
         ) : null}
       </div>

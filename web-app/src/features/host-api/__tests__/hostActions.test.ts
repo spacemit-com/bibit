@@ -84,17 +84,17 @@ describe('宿主级动作', () => {
     await expect(
       actions.invoke('conversation.create', { target: agentTarget('expert') })
     ).resolves.toEqual({ status: 'completed' })
-    expect(localStorage.getItem('bibit:agent:worker')).toBe('expert')
+    expect(localStorage.getItem('bibit:agent:pending:worker')).toBe('expert')
     expect(navigate).toHaveBeenCalledWith({ to: '/', replace: false })
   })
 
-  it('还需要选模型的专家按可用处理，与挑选器保持一致', async () => {
-    const invoke = invokeSequence(identity('worker'), [needsModel], identity('worker'))
+  it.each(['agent_model_required', 'global_model_required'])('可为首页预选缺少模型的专家（%s）', async unavailableReason => {
+    const invoke = invokeSequence(identity('worker'), [{ ...needsModel, unavailableReason }], identity('worker'))
     const { actions } = api(invoke)
     await expect(
       actions.invoke('conversation.create', { target: agentTarget('cold') })
     ).resolves.toEqual({ status: 'completed' })
-    expect(localStorage.getItem('bibit:agent:worker')).toBe('cold')
+    expect(localStorage.getItem('bibit:agent:pending:worker')).toBe('cold')
   })
 
   it('专家不存在时拒绝，且不写入预选、不导航', async () => {
@@ -103,7 +103,7 @@ describe('宿主级动作', () => {
     await expect(
       actions.invoke('conversation.create', { target: agentTarget('gone') })
     ).resolves.toMatchObject({ status: 'rejected', error: { code: 'INVALID_INPUT' } })
-    expect(localStorage.getItem('bibit:agent:worker')).toBeNull()
+    expect(localStorage.getItem('bibit:agent:pending:worker')).toBeNull()
     expect(navigate).not.toHaveBeenCalled()
   })
 
@@ -113,7 +113,7 @@ describe('宿主级动作', () => {
     await expect(
       actions.invoke('conversation.create', { target: agentTarget('expert') })
     ).resolves.toMatchObject({ status: 'rejected', error: { code: 'FAILED', retryable: true } })
-    expect(localStorage.getItem('bibit:agent:worker')).toBeNull()
+    expect(localStorage.getItem('bibit:agent:pending:worker')).toBeNull()
     expect(navigate).not.toHaveBeenCalled()
   })
 
@@ -165,7 +165,7 @@ describe('conversation.compose', () => {
         skills: [skillTarget('writer')],
       })
     ).resolves.toEqual({ status: 'completed' })
-    expect(localStorage.getItem('bibit:agent:worker')).toBe('expert')
+    expect(localStorage.getItem('bibit:agent:pending:worker')).toBe('expert')
     expect(takeComposeSkills('worker')).toMatchObject([{ id: 'writer' }])
   })
 
@@ -255,5 +255,31 @@ describe('conversation.compose', () => {
     expect(usePrompt.getState().prompt).toBe('')
     expect(takeComposeSkills('worker')).toEqual([])
     expect(navigate).not.toHaveBeenCalled()
+  })
+})
+
+describe('feature.open', () => {
+  it('没有可信来源时拒绝，且不导航、不触碰 Runtime', async () => {
+    const invoke = invokeSequence()
+    const { actions, navigate } = api(invoke)
+    await expect(
+      actions.invoke('feature.open', {
+        target: { kind: 'page', contributionId: 'home' },
+      })
+    ).resolves.toMatchObject({
+      status: 'rejected',
+      error: { code: 'NOT_GRANTED' },
+    })
+    expect(invoke).not.toHaveBeenCalled()
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('来源可选，不影响旧 conversation 动作', async () => {
+    const invoke = invokeSequence()
+    const { actions, navigate } = api(invoke)
+    await expect(
+      actions.invoke('conversation.create', {})
+    ).resolves.toEqual({ status: 'completed' })
+    expect(navigate).toHaveBeenCalledWith({ to: '/', replace: false })
   })
 })

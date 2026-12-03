@@ -496,7 +496,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn menu_only_exposes_ball_main_and_quit() {
+    async fn keyboard_only_menu_keeps_ball_main_and_quit() {
+        crate::core::native_text::set_language("zh-CN");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut tray = BibitTray::new(tx);
         let menu = ksni::Tray::menu(&tray);

@@ -37,6 +37,14 @@ export type TraceGroupProps = {
    * working branch, and no duration timer is started.
    */
   isStreaming?: boolean
+  /**
+   * Span measured by the caller for the same turn. The trace cards are only
+   * aggregated once the run ends, so this component frequently mounts after
+   * `isStreaming` is already false and never starts its own clock; without a
+   * caller-supplied span the summary degrades to a bare step count. Used only
+   * when the group could not time itself.
+   */
+  durationMs?: number
   /** Pins the group open (a pending approval blocks the turn). Never closes. */
   forceOpen?: boolean
   open?: boolean
@@ -49,6 +57,7 @@ export const TraceGroup = memo(
   ({
     items,
     isStreaming,
+    durationMs: callerDurationMs,
     forceOpen = false,
     open,
     onOpenChange,
@@ -80,15 +89,17 @@ export const TraceGroup = memo(
     // replay) never starts a clock, so its summary reports step counts instead
     // of inventing a duration.
     const firstLiveAt = useRef<number | null>(null)
-    const [durationMs, setDurationMs] = useState<number | undefined>(undefined)
+    const [measuredMs, setMeasuredMs] = useState<number | undefined>(undefined)
     useEffect(() => {
       if (isStreaming) {
         if (firstLiveAt.current === null) firstLiveAt.current = Date.now()
         return
       }
       if (firstLiveAt.current === null) return
-      setDurationMs(Date.now() - firstLiveAt.current)
+      setMeasuredMs(Date.now() - firstLiveAt.current)
     }, [isStreaming])
+
+    const durationMs = measuredMs ?? callerDurationMs
 
     const summary = useMemo(
       () =>

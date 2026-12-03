@@ -3,23 +3,33 @@ import { act, renderHook } from '@testing-library/react'
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), handler: undefined as undefined | ((event: { payload: unknown }) => void) }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: mocks.listen }))
+import i18n from '@/i18n/setup'
 import { mergeSessionFeed, useSessionFeed, type SessionFeed } from '../useSessionFeed'
 const base: SessionFeed = { targetId: 'a', runtimeEpoch: '1', sessionId: 's', events: [{ seq: 2, type: 'run/completed', time: 0, data: {} }], hiddenRunIds: [], baseSeq: 2, lastSeq: 2, hasMore: true, connectionStatus: 'connected' }
 
 it('保存失败通过独立摘要显示原因，恢复后清除提示且正文保持不变', async () => {
   mocks.invoke.mockResolvedValue(base)
-  const { result } = renderHook(() => useSessionFeed('s', '1'))
+  const { result, rerender } = renderHook(() => useSessionFeed('s', '1'))
   await act(async () => {})
   const persistence = { state: 'error' as const, durable_events: 3, pending_events: 2,
     error: { code: 'session_log_write_failed', message: '无法保存对话；底层原因：No space left on device', details: { cause: 'No space left on device' } } }
   act(() => mocks.handler?.({ payload: { ...base, sessionId: '', kind: 'summary', events: [],
     summary: { sessions: [{ id: 's', persistence }] } } }))
-  expect(result.current.error).toContain('No space left on device')
+  expect(result.current.error).toBe("Couldn't save the conversation")
   expect(result.current.feed?.events).toEqual(base.events)
   expect(result.current.halted).toBe(false)
+  expect(result.current.feed?.persistence?.error?.details?.cause).toBe('No space left on device')
+  try {
+    i18n.changeLanguage('zh-CN')
+    rerender()
+    expect(result.current.error).toBe('无法保存会话')
+  } finally {
+    i18n.changeLanguage('en')
+    rerender()
+  }
   act(() => mocks.handler?.({ payload: { ...base, sessionId: '', kind: 'summary', events: [],
     summary: { sessions: [{ id: 'other', persistence }] } } }))
-  expect(result.current.error).toContain('No space left on device')
+  expect(result.current.error).toBe("Couldn't save the conversation")
   act(() => mocks.handler?.({ payload: { ...base, sessionId: '', kind: 'summary', events: [],
     summary: { sessions: [{ id: 's', persistence: { state: 'saved', error: null } }] } } }))
   expect(result.current.error).toBe('')

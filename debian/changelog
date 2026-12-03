@@ -1,3 +1,9 @@
+bibit (1.0.0~rc3) UNRELEASED; urgency=medium
+
+  * Prepare the BiBit RC3 public source snapshot.
+
+ -- BiBit Team <bianbu@spacemit.com>  Thu, 03 Dec 2026 16:59:02 +0800
+
 bibit (1.0.0~beta1) stable; urgency=medium
 
   * Publish the 1.0Beta1 public snapshot.

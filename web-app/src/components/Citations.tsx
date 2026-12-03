@@ -168,6 +168,7 @@ export const Citations = memo(
     // share one continuous numbering that matches the inline superscripts.
     indexOffset?: number
   }) => {
+  const { t } = useAppTranslation()
   useEnsureAttachmentNames(payload.kind === 'rag' ? payload.threadId : undefined)
 
   const items = useMemo(() => {
@@ -193,12 +194,18 @@ export const Citations = memo(
 
   const heading =
     payload.kind === 'rag'
-      ? `${payload.citations.length} document ${
-          payload.citations.length === 1 ? 'citation' : 'citations'
-        }`
-      : `${payload.citations.length} web ${
-          payload.citations.length === 1 ? 'source' : 'sources'
-        }`
+      ? t(
+          payload.citations.length === 1
+            ? 'chat:citations.ragOne'
+            : 'chat:citations.ragMany',
+          { count: payload.citations.length }
+        )
+      : t(
+          payload.citations.length === 1
+            ? 'chat:citations.webOne'
+            : 'chat:citations.webMany',
+          { count: payload.citations.length }
+        )
 
   return (
     <div className="mt-4 space-y-2">
@@ -206,7 +213,7 @@ export const Citations = memo(
         {heading}
         {payload.query && (
           <span className="ml-2 normal-case font-normal text-muted-foreground/70">
-            for &ldquo;{payload.query}&rdquo;
+            {t('chat:citations.forQuery', { query: payload.query })}
           </span>
         )}
       </h4>

@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import type { FeatureHostActionApiV1 } from '@bibit/feature-sdk'
 import type {
   FeatureHostActionErrorCodeV1,
+  FeatureHostActionRegistryV1,
   FeatureHostActionResultV1,
   FeatureResourceRefV1,
 } from '@bibit/feature-contracts'
@@ -11,7 +12,10 @@ import { stageComposeSkills } from '@/lib/pendingComposeSkills'
 import { usePrompt } from '@/hooks/usePrompt'
 import { useThreads } from '@/hooks/useThreads'
 import type { RuntimeAgent } from '@/lib/runtime-contract'
-import type { FeatureNavigate } from '@/features/host/registry'
+import {
+  openFeatureContributionInput,
+  type FeatureOpenContext,
+} from './featureNavigation'
 import i18n from '@/i18n/setup'
 
 type TauriInvoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
@@ -21,9 +25,13 @@ interface RuntimeTargetIdentity {
   runtimeEpoch: string
 }
 
-export interface HostActionContext {
-  readonly navigate: FeatureNavigate
-}
+/**
+ * 导航上下文：`navigate` 由宿主注入，`featureId`/`pluginVersion`/
+ * `featureInstanceToken` 由宿主从可信 manifest 绑定（`createDefaultFeatureHostApi`），
+ * Feature 调用者无法通过动作输入提供。它们都可缺省，以兼容旧 conversation 测试与调用点；
+ * `feature.open` 要求至少有可信 `featureId`。
+ */
+export type HostActionContext = FeatureOpenContext
 
 /** 预置文本上限对齐宿主既有输入通道（Runtime 侧同为 16_000 字符）。 */
 const MAX_COMPOSE_PROMPT_CHARS = 16_000
@@ -99,11 +107,27 @@ export const createHostActionsApi = (
   tauriInvoke: TauriInvoke = invoke
 ): FeatureHostActionApiV1 => ({
   async invoke(action, input) {
-    if (action === 'conversation.create') {
-      return createConversation(input, context, tauriInvoke)
+    // The generic interface correlates `action` with `input`, but an
+    // implementation sees the uncorrelated union. Compare through a widened
+    // name and narrow explicitly so adding a new action does not silently break
+    // the existing ones.
+    const actionName: string = action
+    if (actionName === 'conversation.create') {
+      return createConversation(
+        input as FeatureHostActionRegistryV1['conversation.create']['input'],
+        context,
+        tauriInvoke
+      )
     }
-    if (action === 'conversation.compose') {
-      return composeConversation(input, context, tauriInvoke)
+    if (actionName === 'conversation.compose') {
+      return composeConversation(
+        input as FeatureHostActionRegistryV1['conversation.compose']['input'],
+        context,
+        tauriInvoke
+      )
+    }
+    if (actionName === 'feature.open') {
+      return openFeatureContributionInput(context, input)
     }
     return rejected('UNSUPPORTED', `Unknown host action: ${String(action)}`)
   },

@@ -13,9 +13,20 @@ const HEARTBEAT_PROBE_ATTEMPTS: usize = 3;
 const STATUS_COMMAND: &[u8] = b"{\"cmd\":\"get_status\"}\n";
 
 #[derive(Clone, Copy)]
-pub(super) enum Reply {
+pub(super) enum Reply<'a> {
     Sent,
     Status,
+    CancelSnapshot(&'a str),
+    /// `get_status` 一次会连发两个事件：`status` 与 `parameters`（阈值、识别语言等
+    /// 都在后者里）。回执按 kind 分别收，调用方再把两份合并起来——否则先到的
+    /// `status` 会让循环直接返回，`parameters` 永远被丢掉（BIT-CONFIG-03/13 因此
+    /// 在界面上一直读不到灵敏度与语言）。
+    Parameters,
+    /// 参数会广播给所有连接；只有目标语言匹配才是本次设置的确认。
+    Language(&'a str),
+    AudioSources(&'a str),
+    /// 只读查询的确认事件：按事件名匹配，不借用旧命令的字段语义。
+    Event(&'a str),
     Cancelled(u64),
 }
 
@@ -79,7 +90,7 @@ async fn write_until<W: AsyncWrite + Unpin>(
         .map_err(|error| format!("无法写入语音命令: {error}"))
 }
 
-async fn connect_until(path: &Path, deadline: Instant) -> Result<UnixStream, String> {
+pub(super) async fn connect_until(path: &Path, deadline: Instant) -> Result<UnixStream, String> {
     timeout_at(deadline, UnixStream::connect(path))
         .await
         .map_err(|_| "语音命令超时".to_owned())?
@@ -89,7 +100,7 @@ async fn connect_until(path: &Path, deadline: Instant) -> Result<UnixStream, Str
 pub(super) async fn command_at(
     path: &Path,
     payload: &[u8],
-    reply: Reply,
+    reply: Reply<'_>,
     deadline: Instant,
     still_current: impl Fn() -> bool,
 ) -> Result<Option<Value>, String> {
@@ -99,23 +110,39 @@ pub(super) async fn command_at(
     if !still_current() {
         return Err("语音会话已过期".to_owned());
     }
+    let stream = connect_until(path, deadline).await?;
+    let mut reader = EventReader::new(BufReader::new(stream));
+    command_on(&mut reader, payload, reply, deadline, still_current).await
+}
+
+pub(super) async fn command_on(
+    reader: &mut EventReader<BufReader<UnixStream>>,
+    payload: &[u8],
+    reply: Reply<'_>,
+    deadline: Instant,
+    still_current: impl Fn() -> bool,
+) -> Result<Option<Value>, String> {
     timeout_at(deadline, async {
-        let mut stream = connect_until(path, deadline).await?;
         if !still_current() {
             return Err("语音会话已过期".to_owned());
         }
-        write_until(&mut stream, payload, deadline).await?;
+        write_until(reader.reader.get_mut(), payload, deadline).await?;
         if matches!(reply, Reply::Sent) {
             return Ok(None);
         }
-        let mut reader = EventReader::new(BufReader::new(stream));
         while let Some(event) = reader.next().await? {
             let kind = event.get("event").and_then(Value::as_str);
             let session_id = event.get("session_id").and_then(Value::as_u64);
             if kind == Some("error") {
                 let code = event.get("code").and_then(Value::as_str).unwrap_or("UNKNOWN");
                 if matches!(code, "SERVICE_OFFLINE" | "SERVICE_DISCONNECTED")
+                    // 无归属的持久化失败由事件桥显示，不能判成当前命令失败。
+                    || matches!(reply, Reply::Language(expected) if code == "BAD_LANGUAGE"
+                        && event.get("to").and_then(Value::as_str) == Some(expected))
                     || matches!(reply, Reply::Cancelled(expected) if code == "SESSION_MISMATCH" && session_id == Some(expected))
+                    // 旧版服务不认识新命令时只回 BAD_COMMAND（发给请求方），快速降级，
+                    // 不必等到命令超时。
+                    || matches!(reply, Reply::Event(_) if matches!(code, "BAD_COMMAND" | "UNKNOWN_COMMAND"))
                 {
                     return Err(format!("语音命令失败: {code}"));
                 }
@@ -123,6 +150,17 @@ pub(super) async fn command_at(
             let accepted = match reply {
                 Reply::Sent => false,
                 Reply::Status => kind == Some("status"),
+                Reply::CancelSnapshot(expected) => kind == Some("status")
+                    && (event.get("cancel_snapshot").and_then(Value::as_bool) != Some(true)
+                        || event.get("cancel_request_id").and_then(Value::as_str) == Some(expected)),
+                Reply::Parameters => kind == Some("parameters"),
+                Reply::Language(expected) => kind == Some("parameters")
+                    && event.get("qwen3_language").and_then(Value::as_str) == Some(expected),
+                Reply::AudioSources(expected) => {
+                    kind == Some("audio_sources")
+                        && event.get("request_id").and_then(Value::as_str) == Some(expected)
+                }
+                Reply::Event(expected) => kind == Some(expected),
                 Reply::Cancelled(expected) => session_id == Some(expected)
                     && (matches!(kind, Some("session_cancelled" | "session_exit"))
                         || (kind == Some("status")

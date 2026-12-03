@@ -301,7 +301,7 @@ pub struct DeliveryInformation {
 
 fn embedded_delivery_information(product_version: String) -> DeliveryInformation {
     DeliveryInformation {
-        product_version: product_version.replace("1.0.0-beta.1", "1.0Beta1"),
+        product_version,
         build_version: option_env!("BIBIT_BUILD_VERSION")
             .filter(|value| !value.is_empty())
             .unwrap_or("development"),
@@ -334,12 +334,6 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use tempfile::tempdir;
-
-    #[test]
-    fn delivery_information_uses_public_beta_label() {
-        let information = embedded_delivery_information("1.0.0-beta.1".to_string());
-        assert_eq!(information.product_version, "1.0Beta1");
-    }
 
     #[test]
     fn delivery_information_embeds_distributed_license_material() {

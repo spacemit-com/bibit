@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { formatRuntimeCommandError } from '@/lib/runtime-contract'
-import i18n from '@/i18n/setup'
+import { useTranslation } from '@/i18n/react-i18next-compat'
+import { failureSummary, operationFailure, type OperationFailure } from '@/lib/operation-failure'
 import { appendFolded, foldSessionEvents } from '@/lib/runtime-session-fold'
 import type { SessionEvent } from '@/lib/runtime-session-projection'
 import { markStreamArrival } from '@/lib/stream-timings'
@@ -61,7 +61,7 @@ function lastDelta(events: readonly SessionEvent[]) {
 }
 /** 读超时按可重试错误收尾；code 与 Rust 侧 read_timeout 对齐，文案按界面语言给。 */
 function readTimeout(): Error & { code: string; recoverable: boolean } {
-  return Object.assign(new Error(i18n.t('chat:sessionReadTimeout')), { code: 'read_timeout', recoverable: true })
+  return Object.assign(new Error('Session read timed out'), { code: 'read_timeout', recoverable: true })
 }
 /** 给单个 promise 加截止时间；到期后原请求的结果不再参与状态更新。 */
 function withDeadline<T>(promise: Promise<T>, ms: number) {
@@ -140,7 +140,7 @@ function isNotFound(cause: unknown) {
   const detail = cause && typeof cause === 'object' ? cause as Record<string, unknown> : {}
   const details = detail.details && typeof detail.details === 'object' ? detail.details as Record<string, unknown> : {}
   // 不能按错误码区分「路由不存在」和「会话不存在」：Runtime 对两者都回
-  // `{"error":{"code":"not_found"}}`（设备实测）。因此任何 404 都退回
+  // `{"error":{"code":"not_found"}}`（K3DEB1 0.1.23 实测）。因此任何 404 都退回
   // 原始事件窗口再确认一次——路由缺失时它救回旧 Runtime，会话确实不存在时它也回 404，
   // 用户看到的是同一个错误，代价只是一次多余的请求。
   return Number(details.httpStatus ?? detail.status) === 404
@@ -200,7 +200,8 @@ export function useSessionFeed(
     if (control || elapsed >= NOTIFY_FRAME_MS) publishFeed()
     else if (notifyTimer.current === undefined) notifyTimer.current = setTimeout(publishFeed, NOTIFY_FRAME_MS - elapsed)
   }
-  const [error, setError] = useState('')
+  const { t } = useTranslation()
+  const [failure, setFailure] = useState<{ error: OperationFailure; retry?: 'retrying' | 'stopped' }>()
   // 读取已经停止且不会再自动重试：此时没有 feed，也就永远不会有快照落地。
   // 视图必须靠它区分「还在读」和「读不动了」，否则会一直显示加载态。
   const [halted, setHalted] = useState(false)
@@ -210,7 +211,7 @@ export function useSessionFeed(
     setLoadedAnchor(undefined)
     if (!enabled) {
       installFeed(undefined)
-      setError('')
+      setFailure(undefined)
       return
     }
     let disposed = false
@@ -225,7 +226,7 @@ export function useSessionFeed(
     // 同一会话因 Runtime 重连而刷新 epoch 时，历史页仍可能暂时不可用。
     // 保留上一个已验证快照直到新快照抵达，避免把整段对话替换成加载提示。
     if (feedRef.current?.sessionId !== sessionId) installFeed(undefined)
-    setError('')
+    setFailure(undefined)
     // 后台窗口的定时器会被系统拉长，回到前台立刻补上最新状态。
     const onVisible = () => { if (document.visibilityState === 'visible') publishFeed() }
     document.addEventListener('visibilitychange', onVisible)
@@ -244,7 +245,7 @@ export function useSessionFeed(
             setHalted(true)
             // 控制台诊断不进界面，保持中文原文。
             console.warn(`[SessionFeed] 初始化事件缓冲溢出（积压 ${bufferedEvents} 事件 / ${(bufferedBytes / 1024 / 1024).toFixed(1)}MiB），读取已暂停`)
-            setError(i18n.t('chat:feedBufferFull'))
+            setFailure({ error: operationFailure('chat:feedBufferFull') })
           }
         }
         else {
@@ -271,7 +272,7 @@ export function useSessionFeed(
           setLoadedAnchor(anchored ? anchorSeq : undefined)
           buffered.length = 0
           ready = true
-          setError('')
+          setFailure(undefined)
         } catch (cause) {
           if (disposed || paused) return
           const detail = cause && typeof cause === 'object' ? cause as Record<string, unknown> : {}
@@ -279,13 +280,13 @@ export function useSessionFeed(
           const status = Number(details.httpStatus ?? detail.status)
           const permanent = detail.recoverable === false || (status >= 400 && status < 500 && ![408, 429].includes(status)) || ['session_not_found', 'session_conflict', 'unsupported_operation', 'invalid_request'].includes(String(detail.code))
           const retryable = !permanent && attemptIndex < READ_RETRIES && Date.now() - startedAt < READ_BUDGET_MS
-          setError(i18n.t(retryable ? 'chat:feedReadRetrying' : 'chat:feedReadRetryStopped', { error: formatRuntimeCommandError(cause) }))
+          setFailure({ error: operationFailure('chat:sessionReadFailed', cause), retry: retryable ? 'retrying' : 'stopped' })
           if (retryable) retryTimer = setTimeout(() => { void load(attemptIndex + 1) }, Math.min(READ_RETRY_BASE_MS * 2 ** attemptIndex, READ_RETRY_MAX_MS))
           else { buffered.length = 0; unlisten?.(); setHalted(true) }
         }
       }
       await load()
-    })().catch(cause => { if (!disposed) { setError(formatRuntimeCommandError(cause)); setHalted(true) } })
+    })().catch(cause => { if (!disposed) { setFailure({ error: operationFailure('chat:sessionReadFailed', cause), retry: 'stopped' }); setHalted(true) } })
     return () => {
       disposed = true
       clearTimeout(retryTimer)
@@ -306,14 +307,21 @@ export function useSessionFeed(
       if (generation.current !== currentGeneration) return false
       if (feedRef.current?.paused) return false
       installFeed(mergeSessionFeed(feedRef.current, older))
+      setFailure(current => current?.error.fallback === 'chat:sessionOlderReadFailed' ? undefined : current)
       return true
-    } catch (cause) { if (generation.current === currentGeneration) setError(formatRuntimeCommandError(cause)); return false }
+    } catch (cause) { if (generation.current === currentGeneration) setFailure({ error: operationFailure('chat:sessionOlderReadFailed', cause) }); return false }
   }
   // epoch 变化会启动新的权威读取；在它完成前，旧 epoch 的同一会话快照仍可安全展示。
   // 会话 ID 变化时已在 effect 开头清空，因此不会串到另一段会话。
   const currentFeed = enabled && feed?.sessionId === sessionId ? feed : undefined
-  const persistenceError = currentFeed?.persistence?.error
-  const visibleError = [error, persistenceError?.message].filter(Boolean).join('\n')
+  const summary = failure ? failureSummary(failure.error) : ''
+  const readError = failure?.retry
+    ? t(failure.retry === 'retrying' ? 'chat:feedReadRetrying' : 'chat:feedReadRetryStopped', { error: summary })
+    : summary
+  const persistenceError = currentFeed?.persistence?.state === 'error'
+    ? failureSummary(operationFailure('chat:sessionSaveFailed', currentFeed.persistence.error))
+    : ''
+  const visibleError = [readError, persistenceError].filter(Boolean).join('\n')
   return {
     feed: currentFeed,
     error: visibleError,

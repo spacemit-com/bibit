@@ -1,0 +1,40 @@
+{
+  "name": "reject-interaction-invalid-service-id",
+  "expect": "reject",
+  "note": "serviceId uses the same slug shape as Feature and contribution ids.",
+  "manifest": {
+    "manifestSchemaVersion": 1,
+    "sdkApiVersion": 1,
+    "id": "conformance",
+    "version": "0.1.0",
+    "owner": "platform-team",
+    "display": {
+      "titleKey": "conformance:title",
+      "fallbackTitle": "Conformance",
+      "iconKey": "feature"
+    },
+    "targets": [
+      "desktop"
+    ],
+    "requiredHostCapabilities": [
+      "host:actions",
+      "service:store"
+    ],
+    "contributions": {
+      "pages": [],
+      "settings": [],
+      "conversation": [],
+      "interactions": [
+        {
+          "id": "pending-approvals",
+          "serviceId": "Store",
+          "listOperationId": "interactions.list",
+          "respondOperationId": "interactions.respond"
+        }
+      ],
+      "locales": [
+        "en"
+      ]
+    }
+  }
+}

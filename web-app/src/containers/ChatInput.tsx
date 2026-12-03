@@ -1,5 +1,5 @@
 import { useOverlayConversationStore } from '@/stores/overlay-conversation-store'
-import { currentWindowSurface } from '@/lib/window-surface'
+import { currentWindowSurface, VOICE_OVERLAY_CANCEL_EVENT, type WindowSurface } from '@/lib/window-surface'
 import TextareaAutosize from 'react-textarea-autosize'
 import { cn, formatBytes } from '@/lib/utils'
 import { usePrompt } from '@/hooks/usePrompt'
@@ -18,11 +18,12 @@ import {
   DropdownMenuTrigger,
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
-import { ArrowRight, PlusIcon, Sparkles, BookOpen, Check, ChevronDown } from 'lucide-react'
+import { ArrowRight, PlusIcon, Sparkles, Check } from 'lucide-react'
 import {
   IconPhoto,
   IconMusic,
   IconVideo,
+  IconScreenshot,
   IconTool,
   IconCodeCircle2,
   IconPlayerStopFilled,
@@ -39,7 +40,6 @@ import { Popover, PopoverTrigger } from '@/components/ui/popover'
 import { filterRuntimeSkills, skillDisplayName, skillLocalizedDescription, skillMatchedOnlyByDescription, useRuntimeSkills, type RuntimeSkill } from '@/hooks/useRuntimeSkills'
 import { takeComposeSkills } from '@/lib/pendingComposeSkills'
 import { slashCompletion } from '@/lib/slash-completion'
-import { KNOWLEDGE_BASE_NAME, KnowledgeRetrievalError } from '@/lib/knowledge-retrieval'
 import { BotIcon } from 'lucide-react'
 import { useTranslation } from '@/i18n/react-i18next-compat'
 import { useGeneralSetting } from '@/hooks/useGeneralSetting'
@@ -89,16 +89,23 @@ import {
   createDocumentAttachment,
   createAudioAttachment,
   createVideoAttachment,
+  createScreenshotAttachment,
+  MAX_SCREENSHOT_DRAFTS,
+  type ScreenshotCapture,
 } from '@/types/attachment'
 import { useAgentMode } from '@/hooks/useAgentMode'
 import { useWebSearchConfig } from '@/hooks/useWebSearchConfig'
 import { useRuntimeStore } from '@/stores/runtime-store'
-import { describeRuntimeCommandError, formatRuntimeCommandError } from '@/lib/runtime-contract'
+import { formatRuntimeCommandError } from '@/lib/runtime-contract'
+import { failureSummary, isOperationFailure, LocalizedOperationError, operationFailure, type OperationFailure } from '@/lib/operation-failure'
+import { isSessionTimelineError, sessionCommandFailure } from '@/lib/session-command-failure'
 import { useRuntimeAgents } from '@/hooks/useRuntimeAgents'
-import { invoke } from '@tauri-apps/api/core'
+import { runtimeAgentDisplayName } from '@/lib/runtimeAgentPresentation'
+import { canSelectRuntimeAgent } from '@/lib/runtimeAgentSelection'
+import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { withRuntimeController } from '@/lib/runtime-controller'
-import { useVoiceInputStore } from '@/stores/voice-input-store'
+import { discardScreenshotDraft } from '@/lib/screenshot-drafts'
 
 import { traceStartup } from '@/services/app/startup-trace'
 
@@ -108,7 +115,9 @@ export type ChatInputFile = {
   type: string
   mediaType: string
   url: string
-  resourceId?: string
+  filePath?: string
+  fileName?: string
+  fileType?: string
 }
 
 type RuntimeAttachmentGrant = {
@@ -116,6 +125,9 @@ type RuntimeAttachmentGrant = {
   displayName: string
   byteLength?: number
 }
+
+// 与后端截图命令的窗口白名单一致：status-popup/voice-ball 不显示截图入口。
+const SCREENSHOT_SURFACES: WindowSurface[] = ['main', 'voice-overlay']
 
 type ChatInputProps = {
   className?: string
@@ -126,15 +138,15 @@ type ChatInputProps = {
   onSubmit?: (
     text: string,
     files?: ChatInputFile[],
-    skillIds?: string[],
-    enableKnowledge?: boolean
-  ) => void | { skillIds: string[] } | Promise<void | { skillIds: string[] }>
+    skillIds?: string[]
+  ) => void | { skillIds: string[]; attachmentFilePaths?: string[] } | Promise<void | { skillIds: string[]; attachmentFilePaths?: string[] }>
   onStop?: () => void
   chatStatus?: ChatStatus
 }
 
 // Video containers llama-server can decode via ffmpeg/ffprobe into frames.
 const VIDEO_EXTS = ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v']
+// 连拍上限：再多就不是"问一句话"而是传相册了。
 const videoMimeForExt = (ext: string | undefined): string => {
   switch (ext) {
     case 'mov':
@@ -192,7 +204,6 @@ const ChatInput = memo(function ChatInput({
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const [isFocused, setIsFocused] = useState(false)
   const [rows, setRows] = useState(1)
-  const [enableKnowledge, setEnableKnowledge] = useState(false)
   const [submitBusy, setSubmitBusy] = useState(false)
   const serviceHub = useServiceHub()
   const abortControllers = useAppState((state) => state.abortControllers)
@@ -215,7 +226,6 @@ const ChatInput = memo(function ChatInput({
     (state) => state.tokenCounterCompact
   )
   const runtimeEnabled = useRuntimeStore((state) => state.enabled)
-  const voiceInputMode = useVoiceInputStore((state) => state.mode)
   const runtimeId = useRuntimeStore((state) => state.runtimeId)
   const runtimeEpoch = useRuntimeStore((state) => state.runtimeEpoch)
   const sessionEvents = useRuntimeStore(
@@ -224,10 +234,6 @@ const ChatInput = memo(function ChatInput({
   const runtimeAttachmentsEnabled = useRuntimeStore(
     (state) => Boolean(state.enabled && state.capabilities?.sessionAttachments)
   )
-  const runtimeAttachmentReason =
-    runtimeEnabled && !currentThreadId
-      ? t('chat:attachmentsNeedConversation')
-      : ''
   const choosingAgent = Boolean(sessionEvents && !onSubmit)
   const runtimeSkillsEnabled = useRuntimeStore(
     (state) =>
@@ -246,7 +252,11 @@ const ChatInput = memo(function ChatInput({
       ? current : [...current, { ...skill }])
   }, [])
   const removeSkill = (id: string) => setSelectedSkills(current => current.filter(skill => skill.id !== id))
-  const runtimeAgents = useRuntimeAgents(choosingAgent || skillsAvailable)
+  const runtimeAgents = useRuntimeAgents(choosingAgent || skillsAvailable, {
+    conversationKey: currentThreadId ?? '__new__',
+    selectionEnabled: choosingAgent,
+  })
+  const canSubmitNewRuntimeMessage = Boolean(runtimeAgents.selected && runtimeAgents.targetId)
   // 插件经 `conversation.compose` 预置的临时技能：只在新会话输入框消费一次，
   // 取走即清。之后用户删掉它，与手动挑选的技能走完全一样的路径。
   const stagedComposeTargetId = runtimeAgents.targetId
@@ -261,11 +271,8 @@ const ChatInput = memo(function ChatInput({
         .map(skill => ({ ...skill })),
     ])
   }, [currentThreadId, stagedComposeTargetId, skillsAvailable])
-  const agentLabel = (agent: (typeof runtimeAgents.agents)[number]) => {
-    const name = agent.zhName || agent.name || agent.id
-    const duplicate = runtimeAgents.agents.some(other => other.id !== agent.id && (other.zhName || other.name || other.id) === name)
-    return duplicate ? `${name}（${agent.id}）` : name
-  }
+  const agentLabel = (agent: (typeof runtimeAgents.agents)[number]) =>
+    runtimeAgentDisplayName(agent, i18n.language, t('chat:copyRoleAssistant'))
   const expertName = runtimeAgents.selected ? agentLabel(runtimeAgents.selected) : t('chat:selectAssistant')
   const expertTooltip = runtimeAgents.reason && runtimeAgents.reason !== t('chat:selectAssistant')
     ? runtimeAgents.reason
@@ -279,20 +286,8 @@ const ChatInput = memo(function ChatInput({
   const token = useMemo(() => slashCompletion(prompt,
     cursor.text === prompt ? cursor.start : prompt.length,
     cursor.text === prompt ? cursor.end : prompt.length), [prompt, cursor])
-  // “@”专供知识库：输入 @ 回车即启用，不与 “/” 的技能、命令补全混在一起。
-  const knowledgeMention = useMemo(() => ({
-    kind: 'knowledge' as const, id: 'knowledge', label: KNOWLEDGE_BASE_NAME,
-    description: enableKnowledge
-      ? t('chat:knowledgeEnabledHint')
-      : t('chat:knowledgeDisabledHint'),
-    run: () => setEnableKnowledge(true),
-  }), [enableKnowledge, t])
-  const knowledgeMentionMatched = Boolean(token && [KNOWLEDGE_BASE_NAME, 'knowledge', 'kb', '知识', '资料']
-    .some(alias => alias.toLowerCase().includes(token.query.trim().toLowerCase())))
-  const slashOpen = Boolean(token && isFocused && !composing && !skillPickerOpen &&
-    slashDismissed !== prompt && (token.trigger === '@'
-      ? runtimeEnabled && knowledgeMentionMatched
-      : skillsAvailable))
+  const slashOpen = Boolean(token?.trigger === '/' && isFocused && !composing && !skillPickerOpen &&
+    slashDismissed !== prompt && skillsAvailable)
   const skillCatalog = useRuntimeSkills(skillsAvailable && (skillPickerOpen || (slashOpen && token?.trigger === '/')))
   // 「临时使用技能」只提供这个专家还没有的技能。专家已经在跑两类技能：自己点名的
   // selectors，以及它选的 Plugin 附带的 —— Plugin 一进会话，名下 Skill 就跟着跑
@@ -316,13 +311,13 @@ const ChatInput = memo(function ChatInput({
     skills: skillCatalog.skills.filter(skill => !expertRunsSkill(skill, expertOwnedSelectors)),
   }), [expertOwnedSelectors, skillCatalog])
   const slashMatches = useMemo(() => slashOpen && token
-    ? token.trigger === '@' ? [knowledgeMention] : filterRuntimeSkills(temporarySkillCatalog.skills, token.query).map(skill => ({
+    ? filterRuntimeSkills(temporarySkillCatalog.skills, token.query).map(skill => ({
       kind: 'skill' as const, id: skill.id, label: skillDisplayName(skill, i18n.language),
       // 只命中描述的行，只看名字说不清为什么出现。
       hint: skillMatchedOnlyByDescription(skill, token.query)
         ? skillLocalizedDescription(skill, i18n.language) : '',
       skill,
-    })) : [], [slashOpen, token, temporarySkillCatalog.skills, knowledgeMention, i18n.language])
+    })) : [], [slashOpen, token, temporarySkillCatalog.skills, i18n.language])
   const activeSlashIndex = Math.min(slashIndex, Math.max(slashMatches.length - 1, 0))
   const activeSlashKey = slashMatches[activeSlashIndex]?.id
   useEffect(() => {
@@ -349,31 +344,31 @@ const ChatInput = memo(function ChatInput({
     const item = slashMatches[index]
     if (!item) return
     setSlashIndex(0)
-    if (item.kind === 'knowledge') {
-      // 启用后清掉 @ 词，正文原样保留。
-      const next = replaceSlashToken('')
-      setSlashDismissed(next ?? '')
-      item.run()
-      return
-    }
-    const next = replaceSlashToken('', item.kind === 'skill')
+    const next = replaceSlashToken('', true)
     setSlashDismissed(next ?? '')
-    if (item.kind === 'skill') addSkill(item.skill)
+    addSkill(item.skill)
   }
   const submitting = useRef(false)
+  const isStreaming = chatStatus === 'submitted' || chatStatus === 'streaming'
+  const chatStatusRef = useRef(chatStatus)
+  chatStatusRef.current = chatStatus
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
-  const draftSnapshot = useRef({ prompt, currentThreadId, runtimeId, runtimeEpoch })
+  const selectedAgentId = runtimeAgents.selected?.id
+  const draftSnapshot = useRef({ prompt, currentThreadId, currentThreadTargetId, runtimeId, runtimeEpoch, runtimeEnabled, selectedAgentId })
   if (
     draftSnapshot.current.prompt !== prompt ||
     draftSnapshot.current.currentThreadId !== currentThreadId ||
+    draftSnapshot.current.currentThreadTargetId !== currentThreadTargetId ||
     draftSnapshot.current.runtimeId !== runtimeId ||
-    draftSnapshot.current.runtimeEpoch !== runtimeEpoch
+    draftSnapshot.current.runtimeEpoch !== runtimeEpoch ||
+    draftSnapshot.current.runtimeEnabled !== runtimeEnabled ||
+    draftSnapshot.current.selectedAgentId !== selectedAgentId
   ) {
-    draftSnapshot.current = { prompt, currentThreadId, runtimeId, runtimeEpoch }
+    draftSnapshot.current = { prompt, currentThreadId, currentThreadTargetId, runtimeId, runtimeEpoch, runtimeEnabled, selectedAgentId }
   }
 
   useTools(!runtimeEnabled)
@@ -407,13 +402,21 @@ const ChatInput = memo(function ChatInput({
 
   const selectedModel = useModelProvider((state) => state.selectedModel)
   const selectedProvider = useModelProvider((state) => state.selectedProvider)
-  const [message, setMessage] = useState('')
+  const [message, setMessage] = useState<string | OperationFailure>('')
+  const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false)
+  const [expertMenuOpen, setExpertMenuOpen] = useState(false)
   const [dropdownToolsAvailable, setDropdownToolsAvailable] = useState(false)
   const [tooltipShown, setTooltipShown] = useState<
     'tools' | 'assistants' | false
   >(false)
   const [isDragOver, setIsDragOver] = useState(false)
   const [hasMmproj, setHasMmproj] = useState(false)
+  const [screenshotNoticeSeen, setScreenshotNoticeSeen] = useState(!isPlatformTauri())
+  const [screenshotEnabled, setScreenshotEnabled] = useState(true)
+  const screenshotEnabledRef = useRef(true)
+  const [screenshotBusy, setScreenshotBusy] = useState(false)
+  const screenshotSending = useRef(false)
+  const [pendingScreenshotSend, setPendingScreenshotSend] = useState(false)
   const activeModels = useAppState(useShallow((state) => state.activeModels))
   // Check if selected model is currently loaded/active
   const isModelActive = selectedModel?.id ? activeModels.includes(selectedModel.id) : false
@@ -434,7 +437,7 @@ const ChatInput = memo(function ChatInput({
 
   // Derived: any document currently processing (ingestion in progress)
   const attachmentsKey = runtimeEnabled
-    ? JSON.stringify([currentThreadTargetId ?? '', currentThreadId ?? NEW_THREAD_ATTACHMENT_KEY])
+    ? JSON.stringify([currentThreadTargetId ?? runtimeAgents.targetId ?? '', currentThreadId ?? NEW_THREAD_ATTACHMENT_KEY])
     : currentThreadId ?? NEW_THREAD_ATTACHMENT_KEY
   const attachments = useChatAttachments(
     useCallback(
@@ -448,12 +451,17 @@ const ChatInput = memo(function ChatInput({
   const transferAttachments = useChatAttachments(
     (state) => state.transferAttachments
   )
+  const screenshotDrafts = attachments.filter(attachment => attachment.screenshot)
+  const sendableScreenshotDrafts = screenshotDrafts.filter(attachment => !attachment.submitted)
+  // unknown 回执的草稿先只重试原批次；之后新增的截图留在输入区，不能冒充已发送而被清理。
+  const retryScreenshotDrafts = sendableScreenshotDrafts.filter(attachment => attachment.unknownRetryContent !== undefined)
+  const screenshotSendDrafts = retryScreenshotDrafts.length ? retryScreenshotDrafts : sendableScreenshotDrafts
 
   const ingestingDocs = attachments.some(
     (a) => a.type === 'document' && a.processing
   )
   const ingestingAny = attachments.some((a) => a.processing)
-  const hasSendableMedia = runtimeEnabled ? attachments.some(a => !!a.resourceId && !a.error && !a.processing) : attachments.some(
+  const hasSendableMedia = runtimeEnabled ? attachments.some(a => !(a.screenshot && a.submitted) && (a.screenshot || !!a.filePath || !!a.runtimeFileGrantId) && !a.error && !a.processing) : attachments.some(
     (a) =>
       (a.type === 'image' || a.type === 'audio' || a.type === 'video') &&
       !!a.dataUrl
@@ -520,15 +528,33 @@ const ChatInput = memo(function ChatInput({
   const mcpExtension = extensionManager.get<MCPExtension>(ExtensionTypeEnum.MCP)
   const MCPToolComponent = mcpExtension?.getToolComponent?.()
 
-  const handleSendMessage = async (prompt: string, withoutKnowledge = false) => {
-    if (submitting.current) return
+  const clearSubmittedPrompt = (snapshot: { prompt: string; draftToken: string }) => {
+    const current = usePrompt.getState()
+    if (current.prompt === snapshot.prompt && current.draftToken === snapshot.draftToken) setPrompt('')
+  }
+
+  const handleSendMessage = async (prompt: string, preparedAttachments?: Attachment[], promptSnapshot?: { prompt: string; draftToken: string } | null) => {
+    if (submitting.current || (!preparedAttachments && screenshotSending.current)) return
+    // null 表示这次只重试旧批次，应保留用户为下一批输入的新正文。
+    const submittedPrompt = promptSnapshot === undefined
+      ? { prompt: usePrompt.getState().prompt, draftToken: usePrompt.getState().draftToken }
+      : promptSnapshot
+    if (!preparedAttachments && sendableScreenshotDrafts.length > 0) {
+      setPendingScreenshotSend(true)
+      return
+    }
+    if (runtimeEnabled && !preparedAttachments && attachments.some(a => a.runtime && !a.screenshot) &&
+      ((!onSubmit && !currentThreadId) || attachments.some(a => a.runtime && !a.screenshot && !a.filePath))) {
+      await sendAttachmentDrafts()
+      return
+    }
+    const sendingAttachments = (preparedAttachments ?? attachments)
+      .filter(attachment => !(attachment.screenshot && attachment.submitted))
     if (skillsAvailable && /^\/skills?$/i.test(prompt.trim())) {
-      setSkillPickerOpen(true); setPrompt(''); return
+      setSkillPickerOpen(true); if (submittedPrompt) clearSubmittedPrompt(submittedPrompt); return
     }
     if (runtimeEnabled && !prompt.trim() && hasSendableMedia) prompt = t('chat:runtimeCommands.attachmentPrompt')
-    const useKnowledge = withoutKnowledge ? false : enableKnowledge
-    if (withoutKnowledge) { setEnableKnowledge(false); setMessage('') }
-    if (choosingAgent && (!runtimeAgents.selected || !runtimeAgents.targetId || runtimeAgents.modelRequired)) {
+    if (choosingAgent && !canSubmitNewRuntimeMessage) {
       setMessage(runtimeAgents.reason || t('chat:selectAssistant'))
       return
     }
@@ -543,8 +569,14 @@ const ChatInput = memo(function ChatInput({
       toast.info(t('chat:waitForAttachments'))
       return
     }
-    if (runtimeEnabled && attachments.some((a) => a.error || !a.resourceId)) {
+    if (runtimeEnabled && sendingAttachments.some((a) => a.error || !a.filePath)) {
       setMessage(t('chat:retryFailedAttachments'))
+      return
+    }
+
+    // 旧 Runtime 不支持 sessionEvents 时，附件无法进入文本消息队列；提示等待而不是静默丢附件。
+    if (onSubmit && isStreaming && currentThreadId && !sessionEvents && sendingAttachments.length > 0) {
+      toast.info(t('chat:waitForAnswerBeforeAttachments'))
       return
     }
 
@@ -556,52 +588,51 @@ const ChatInput = memo(function ChatInput({
       if (submitting.current) return
       // When the model is still streaming, queue the message for later
       if (isStreaming && currentThreadId && !sessionEvents) {
-        if (useKnowledge) { setMessage(t('chat:waitForAnswerBeforeKnowledge')); return }
         useMessageQueue.getState().enqueue(currentThreadId, {
           id: generateId(),
           text: prompt,
           createdAt: Date.now(),
         })
-        setPrompt('')
+        if (submittedPrompt) clearSubmittedPrompt(submittedPrompt)
         return
       }
 
-      const imageFiles = attachments
+      const imageFiles = sendingAttachments
         .filter((att) => att.type === 'image' && att.dataUrl)
         .map((att) => ({
           type: 'file',
           mediaType: att.mimeType ?? 'image/jpeg',
           url: att.dataUrl!,
         }))
-      const audioFiles = attachments
+      const audioFiles = sendingAttachments
         .filter((att) => att.type === 'audio' && att.dataUrl)
         .map((att) => ({
           type: 'file',
           mediaType: att.audioFormat === 'mp3' ? 'audio/mpeg' : 'audio/wav',
           url: att.dataUrl!,
         }))
-      const videoFiles = attachments
+      const videoFiles = sendingAttachments
         .filter((att) => att.type === 'video' && att.dataUrl)
         .map((att) => ({
           type: 'file',
           mediaType: att.mimeType ?? 'video/mp4',
           url: att.dataUrl!,
         }))
-      const files = runtimeEnabled
-        ? attachments.flatMap((attachment) => attachment.resourceId
+      const files: ChatInputFile[] = runtimeEnabled
+        ? sendingAttachments.flatMap((attachment) => attachment.filePath
             ? [{
                 type: 'file',
                 mediaType: attachment.mimeType ?? 'application/octet-stream',
-                url: attachment.resourceUrl ?? '',
-                resourceId: attachment.resourceId,
+                url: attachment.previewUrl ?? '',
+                filePath: attachment.filePath,
+                fileName: attachment.name,
+                fileType: attachment.runtimeFileType,
               }]
             : [])
         : [...imageFiles, ...audioFiles, ...videoFiles]
-      const submittedResourceIds = new Set(
+      const submittedFilePaths = new Set(
         files.flatMap((file) =>
-          'resourceId' in file && typeof file.resourceId === 'string'
-            ? [file.resourceId]
-            : []
+          typeof file.filePath === 'string' ? [file.filePath] : []
         )
       )
 
@@ -610,28 +641,28 @@ const ChatInput = memo(function ChatInput({
       setSubmitBusy(true)
       // 乐观清空：点发送即清空输入框，不等服务端回执；内容/知识/附件已捕获到局部，避免清空后用到空值。
       const submittedContent = prompt
-      const submittedKnowledge = useKnowledge
-      const submittedAttachments = attachments
-      setPrompt(''); setEnableKnowledge(false)
+      const submittedAttachments = sendingAttachments
+      if (submittedPrompt) clearSubmittedPrompt(submittedPrompt)
       try {
         const receipt = onSubmit(
           submittedContent,
           files.length > 0 ? files : undefined,
           selectedSkills.length > 0
             ? selectedSkills.map((skill) => skill.id)
-            : undefined,
-          submittedKnowledge
+            : undefined
         )
         const accepted = receipt ? await receipt : undefined
+        const acceptedFilePaths = accepted?.attachmentFilePaths === undefined
+          ? submittedFilePaths : new Set(accepted.attachmentFilePaths)
         const acceptedSkillIds = new Set(accepted?.skillIds ?? selectedSkills.map(skill => skill.id))
         if (mounted.current) {
           // 临时技能随消息一起消费；发送失败时保留在原处便于重发。
           setSelectedSkills(current => current.filter(skill => !submittedSkills.has(skill) || !acceptedSkillIds.has(skill.id)))
-          // 附件清理统一为增量：仅清除本次发送的附件（按资源 ID / 引用），保留等待期间新增的。
+          // 附件清理统一为增量：仅清除本次发送的附件（按 workspace 路径），保留等待期间新增的。
           if (runtimeEnabled) {
             setAttachmentsForThread(attachmentsKey, (current) =>
               current.filter((attachment) =>
-                !attachment.resourceId || !submittedResourceIds.has(attachment.resourceId)
+                attachment.screenshot || !attachment.filePath || !acceptedFilePaths.has(attachment.filePath)
               )
             )
           } else {
@@ -640,15 +671,13 @@ const ChatInput = memo(function ChatInput({
             )
           }
         }
+        return accepted?.attachmentFilePaths ? { attachmentFilePaths: accepted.attachmentFilePaths } : true
       } catch (cause) {
         if (mounted.current) {
-          // 知识库检索失败：回填内容与开关，供用户调整后重试；其余失败不回填，靠消息流 pending 重试。
-          if (cause instanceof KnowledgeRetrievalError) {
-            setPrompt(submittedContent)
-            setEnableKnowledge(submittedKnowledge)
-          }
-          setMessage(describeRuntimeCommandError(cause))
+          setMessage(isSessionTimelineError(cause) ? '' : sessionCommandFailure('send', cause))
         }
+        // 回执未知时同一草稿必须沿用原内容；只有 Runtime 明确判定未提交才允许换内容重发。
+        return cause && typeof cause === 'object' && (cause as { submissionDefinite?: boolean }).submissionDefinite ? false : 'unknown'
       } finally {
         submitting.current = false
         if (mounted.current) setSubmitBusy(false)
@@ -674,7 +703,6 @@ const ChatInput = memo(function ChatInput({
         const messagePayload = {
           text: prompt,
           skillIds: selectedSkills.map((skill) => skill.id),
-          enableKnowledge: useKnowledge,
           files: [] as Array<{ type: string; mediaType: string; url: string }>,
         }
 
@@ -706,6 +734,15 @@ const ChatInput = memo(function ChatInput({
             ...((sessionEvents ? [false, runtimeAgents.targetId] : []) as [boolean?, string?])
           )
 
+          if (sessionEvents && (!mounted.current ||
+            draftSnapshot.current.runtimeEpoch !== snapshot.runtimeEpoch ||
+            draftSnapshot.current.runtimeId !== snapshot.runtimeId ||
+            (draftSnapshot.current.currentThreadId === snapshot.currentThreadId &&
+              (draftSnapshot.current.currentThreadTargetId !== snapshot.currentThreadTargetId ||
+                draftSnapshot.current.selectedAgentId !== snapshot.selectedAgentId)))) {
+            throw new LocalizedOperationError('chat:agentTargetSwitched')
+          }
+
           // Transfer agent mode from home screen to the new thread
           if (isAgentMode) {
             useAgentMode.getState().setAgentMode(newThread.id, true)
@@ -731,14 +768,14 @@ const ChatInput = memo(function ChatInput({
           })
         }
 
-        if (draftSnapshot.current === snapshot) setPrompt('')
+        if (submittedPrompt) clearSubmittedPrompt(submittedPrompt)
         // Don't clear attachments here — document attachments stored under
         // NEW_THREAD_ATTACHMENT_KEY need to survive until the thread detail
         // page transfers and processes them.  The thread detail page's
         // processAndSendMessage already calls clearAttachmentsForThread after
         // processing is complete.
       } catch (cause) {
-        if (mounted.current && draftSnapshot.current.runtimeEpoch === snapshot.runtimeEpoch && draftSnapshot.current.runtimeId === snapshot.runtimeId) setMessage(describeRuntimeCommandError(cause))
+        if (mounted.current && draftSnapshot.current.runtimeEpoch === snapshot.runtimeEpoch && draftSnapshot.current.runtimeId === snapshot.runtimeId) setMessage(operationFailure('chat:conversationCreateFailed', cause))
       } finally {
         submitting.current = false
         if (mounted.current) setSubmitBusy(false)
@@ -769,10 +806,10 @@ const ChatInput = memo(function ChatInput({
     }
   }, [])
 
-  // 浮窗隐藏着挂载，挂载期的 focus() 落不到输入框；语音模式下输入框还是 display:none。
-  // 只有键盘模式才把 DOM 焦点交给它，否则键盘事件进得了 webview（Esc、Tab 生效）却打不了字。
+  // 浮窗隐藏着挂载，挂载期的 focus() 落不到输入框。语音输入已下线，浮窗固定键盘，
+  // 所以打开浮窗/窗口重新聚焦时总是把 DOM 焦点交给输入框，与任何输入方式偏好无关。
   useEffect(() => {
-    if (surface !== 'overlay' || voiceInputMode !== 'keyboard') return
+    if (surface !== 'overlay') return
     const focusInput = () => textareaRef.current?.focus()
     focusInput()
     let disposed = false
@@ -789,7 +826,7 @@ const ChatInput = memo(function ChatInput({
       unlisten?.()
       window.removeEventListener('focus', focusInput)
     }
-  }, [surface, voiceInputMode])
+  }, [surface])
 
   // Focus when component mounts
   useEffect(() => {
@@ -803,6 +840,19 @@ const ChatInput = memo(function ChatInput({
       setTooltipShown(false)
     }
   }, [dropdownToolsAvailable, tooltipShown])
+
+  useEffect(() => {
+    if (surface !== 'overlay') return
+    const closeTransientPopups = () => {
+      setAttachmentMenuOpen(false)
+      setExpertMenuOpen(false)
+      setSkillPickerOpen(false)
+      setDropdownToolsAvailable(false)
+      setTooltipShown(false)
+    }
+    window.addEventListener(VOICE_OVERLAY_CANCEL_EVENT, closeTransientPopups)
+    return () => window.removeEventListener(VOICE_OVERLAY_CANCEL_EVENT, closeTransientPopups)
+  }, [surface])
 
   // Focus when thread changes
   useEffect(() => {
@@ -908,12 +958,24 @@ const ChatInput = memo(function ChatInput({
   )
 
   const selectRuntimeAttachment = useCallback(async (): Promise<Attachment | undefined> => {
-    if (!currentThreadId || !currentThreadTargetId) return
+    const targetId = currentThreadTargetId ?? runtimeAgents.targetId
+    if (!targetId) return
+    const snapshot = draftSnapshot.current
     const grant = await invoke<RuntimeAttachmentGrant | null>('runtime_session_attachment_select', {
-      sessionId: currentThreadId,
-      expectedTargetId: currentThreadTargetId,
+      sessionId: currentThreadId ?? NEW_THREAD_ATTACHMENT_KEY,
+      expectedTargetId: targetId,
     })
     if (!grant) return
+    const current = draftSnapshot.current
+    if (!mounted.current || current.runtimeEpoch !== snapshot.runtimeEpoch || current.runtimeId !== snapshot.runtimeId ||
+      current.currentThreadId !== snapshot.currentThreadId || current.currentThreadTargetId !== snapshot.currentThreadTargetId) {
+      await invoke('runtime_session_attachment_discard', {
+        sessionId: snapshot.currentThreadId ?? NEW_THREAD_ATTACHMENT_KEY,
+        grantId: grant.grantId,
+        expectedTargetId: targetId,
+      }).catch(cause => console.warn('清理迟到的附件授权失败', formatRuntimeCommandError(cause)))
+      return
+    }
     return {
       id: grant.grantId,
       runtimeFileGrantId: grant.grantId,
@@ -923,17 +985,22 @@ const ChatInput = memo(function ChatInput({
       type: 'document',
       runtime: true,
     }
-  }, [currentThreadId, currentThreadTargetId])
+  }, [currentThreadId, currentThreadTargetId, runtimeAgents.targetId])
 
   const uploadRuntimeAttachment = useCallback(async (attachment: Attachment) => {
-    if (!currentThreadId || !currentThreadTargetId || !attachment.id) return
+    if (!attachment.id) return
     let selected = attachment
     if (!selected.runtimeFileGrantId) {
       const replacement = await selectRuntimeAttachment()
       if (!replacement) return
-      selected = { ...replacement, id: attachment.id }
+      selected = { ...replacement, id: attachment.id, screenshotSessionId: attachment.screenshotSessionId }
     }
     const matches = (candidate: Attachment) => candidate.id === selected.id
+    if (!currentThreadId) {
+      setAttachmentsForThread(attachmentsKey, previous => previous.map(candidate => matches(candidate) ? selected : candidate))
+      return
+    }
+    if (!currentThreadTargetId) return
     setAttachmentsForThread(attachmentsKey, previous => previous.map(candidate =>
       matches(candidate) ? { ...selected, processing: true, error: undefined } : candidate
     ))
@@ -942,11 +1009,10 @@ const ChatInput = memo(function ChatInput({
       const result = await withRuntimeController(() => {
         uploadStarted = true
         return invoke<{
-        resourceId: string
-        name: string
-        size: number
-        mimeType: string
-        url: string
+        filePath: string
+        fileName: string
+        fileType: string
+        previewUrl?: string
       }>('runtime_session_attachment_upload', {
         sessionId: currentThreadId,
         grantId: selected.runtimeFileGrantId,
@@ -957,11 +1023,16 @@ const ChatInput = memo(function ChatInput({
         matches(candidate)
           ? {
               ...candidate,
-              name: result.name,
-              size: result.size,
-              mimeType: result.mimeType,
-              resourceId: result.resourceId,
-              resourceUrl: result.url,
+              // 图片/视频按 Runtime 判定的类型渲染预览；其余保持文件 chip。
+              type: result.fileType === 'image'
+                ? 'image'
+                : result.fileType === 'video' ? 'video' : 'document',
+              name: result.fileName,
+              filePath: result.filePath,
+              previewUrl: result.previewUrl,
+              // Runtime 的 file_type 是模型侧类型（image/video/file），与 chip 展示的
+              // 扩展名不是一回事，分开放，发送时再拼进引用。
+              runtimeFileType: result.fileType,
               processed: true,
               processing: false,
               error: undefined,
@@ -969,19 +1040,20 @@ const ChatInput = memo(function ChatInput({
           : candidate
       ))
     } catch (cause) {
-      const error = formatRuntimeCommandError(cause)
+      const failure = operationFailure('common:attachmentErrors.uploadFailed', cause)
       setAttachmentsForThread(attachmentsKey, previous => previous.map(candidate =>
         matches(candidate)
           ? {
               ...candidate,
               processing: false,
               processed: false,
-              error,
+              error: failureSummary(failure),
               ...(uploadStarted ? { runtimeFileGrantId: undefined } : {}),
             }
           : candidate
       ))
-      setMessage(error)
+      // 存描述符而不是译文：语言切换后横幅重新翻译；重试仍由 chip 承担。
+      setMessage(failure)
     }
   }, [attachmentsKey, currentThreadId, currentThreadTargetId, selectRuntimeAttachment, setAttachmentsForThread])
 
@@ -1229,43 +1301,378 @@ const ChatInput = memo(function ChatInput({
       }
     } catch (e) {
       console.error('Failed to attach documents:', e)
-      const desc = e instanceof Error ? e.message : JSON.stringify(e)
-      toast.error(t('chat:attachDocumentsFailed'), { description: desc })
+      toast.error(t('chat:attachDocumentsFailed'), {
+        description: failureSummary(operationFailure('common:attachmentErrors.attachFailed', e)),
+      })
     }
   }
 
+  // 所有截图入口先入当前 target/session 的本地附件草稿，确认后才上传。
+  const handleCaptureScreenshot = async (replace?: Attachment) => {
+    if (replace && useChatAttachments.getState().getAttachments(attachmentsKey)
+      .some(item => item.id === replace.id && (item.screenshotPendingMessageId !== undefined || !item.submitted && item.unknownRetryContent !== undefined))) {
+      setMessage(t('chat:screenshotUnknownLocked'))
+      return
+    }
+    const targetId = currentThreadTargetId ?? runtimeAgents.targetId
+    if (!runtimeAttachmentsEnabled || !targetId || !screenshotEnabled || screenshotBusy ||
+      (choosingAgent && !canSubmitNewRuntimeMessage)) return
+    const isDraftActive = () =>
+      mounted.current && screenshotEnabledRef.current &&
+      draftSnapshot.current.currentThreadTargetId === currentThreadTargetId &&
+      draftSnapshot.current.currentThreadId === currentThreadId &&
+      draftSnapshot.current.runtimeEpoch === runtimeEpoch
+    setScreenshotBusy(true)
+    let capture: ScreenshotCapture | undefined
+    try {
+      capture = await invoke<ScreenshotCapture>('screenshot_capture_region', {
+        sessionId: currentThreadId, expectedTargetId: targetId,
+      })
+      if (!isDraftActive()) throw new LocalizedOperationError('chat:agentTargetSwitched')
+      const captured = createScreenshotAttachment(capture)
+      if (replace?.path) {
+        try {
+          await discardScreenshotDraft(replace)
+        } catch (cause) {
+          if (!isDraftActive()) throw new LocalizedOperationError('chat:agentTargetSwitched')
+          // 旧草稿删不掉时保留它，并把新截图追加进来，避免用户刚完成的选区丢失。
+          let added = false
+          setAttachmentsForThread(attachmentsKey, current => {
+            if (current.filter(item => item.screenshot).length >= MAX_SCREENSHOT_DRAFTS) return current
+            added = true
+            return [...current, captured]
+          })
+          if (added) {
+            setMessage(operationFailure('chat:screenshotCleanupFailed', cause))
+            return
+          }
+          throw operationFailure('chat:screenshotCleanupFailed', cause)
+        }
+        if (!isDraftActive()) {
+          // 旧文件已删除，原草稿必须同步移除，否则切换回来后只剩一个点不动的失效缩略图。
+          setAttachmentsForThread(attachmentsKey, current => current.filter(item => item.id !== replace.id))
+          throw new LocalizedOperationError('chat:agentTargetSwitched')
+        }
+        let accepted = false
+        setAttachmentsForThread(attachmentsKey, current => current.map(item => {
+          if (item.id !== replace.id) return item
+          accepted = true
+          return { ...captured, screenshotSessionId: replace.screenshotSessionId }
+        }))
+        if (!accepted) await invoke('screenshot_discard', { paths: [capture.path], cleanupOnly: true })
+      } else {
+        let accepted = false
+        setAttachmentsForThread(attachmentsKey, current => {
+          if (current.filter(item => item.screenshot).length >= MAX_SCREENSHOT_DRAFTS) return current
+          accepted = true
+          return [...current, captured]
+        })
+        if (!accepted) await invoke('screenshot_discard', { paths: [capture.path], cleanupOnly: true })
+      }
+    } catch (cause) {
+      if (capture) await invoke('screenshot_discard', { paths: [capture.path], cleanupOnly: true }).catch(console.error)
+      const detail = cause as { kind?: string } | undefined
+      if (detail?.kind !== 'cancelled' && detail?.kind !== 'busy') setMessage(isOperationFailure(cause) ? cause : operationFailure(
+        detail?.kind === 'unsupported' ? 'chat:screenshotSendUnsupported'
+          : detail?.kind === 'target_changed' ? 'chat:agentTargetSwitched'
+            : 'chat:screenshotCaptureFailed', cause))
+    } finally { setScreenshotBusy(false) }
+  }
+
+  const removeScreenshotDraft = async (draft: Attachment) => {
+    if (useChatAttachments.getState().getAttachments(attachmentsKey)
+      .some(item => item.id === draft.id && (item.screenshotPendingMessageId !== undefined || !item.submitted && item.unknownRetryContent !== undefined))) {
+      setMessage(t('chat:screenshotUnknownLocked'))
+      return
+    }
+    if (screenshotBusy || screenshotSending.current) return
+    setScreenshotBusy(true)
+    try {
+      await discardScreenshotDraft(draft)
+      setAttachmentsForThread(attachmentsKey, current => current.filter(item => item.id !== draft.id))
+    } catch (cause) { setMessage(operationFailure('chat:screenshotCleanupFailed', cause)) }
+    finally { setScreenshotBusy(false) }
+  }
+
+  const sendAttachmentDrafts = async () => {
+    const pendingDrafts = [...screenshotSendDrafts, ...attachments.filter(item => !item.screenshot)]
+    const sendingScreenshots = screenshotSendDrafts.length > 0
+    if (!runtimeAttachmentsEnabled || !useRuntimeStore.getState().capabilities?.sessionAttachments ||
+      screenshotSending.current || pendingDrafts.length === 0 ||
+      (sendingScreenshots && (!screenshotNoticeSeen || !screenshotEnabledRef.current))) return
+    const promptAtStart = usePrompt.getState()
+    const promptSnapshot = { prompt: promptAtStart.prompt, draftToken: promptAtStart.draftToken }
+    const retryContent = pendingDrafts.find(draft => draft.unknownRetryContent !== undefined)?.unknownRetryContent
+    // 上一轮是未知回执时优先沿用原文，改写过输入或追加截图都不能开出第二条同草稿消息。
+    const content = retryContent ?? (promptSnapshot.prompt.trim() || t('chat:runtimeCommands.attachmentPrompt'))
+    // 这些闸门也会在 handleSendMessage 里触发；必须在创建会话/上传之前执行，避免留下远端孤儿文件。
+    if (submitting.current) return
+    // prop 在异步 grant/upload 期间会更新，读取 ref 才能及时拦住已经开始的 legacy 流式回复。
+    const legacyStreamingNow = () => Boolean(onSubmit && currentThreadId && !sessionEvents &&
+      (chatStatusRef.current === 'submitted' || chatStatusRef.current === 'streaming'))
+    if (legacyStreamingNow()) {
+      toast.info(t('chat:waitForAnswerBeforeAttachments'))
+      return
+    }
+    if (ingestingAny) {
+      toast.info(t('chat:waitForAttachments'))
+      return
+    }
+    if (skillsAvailable && /^\/skills?$/i.test(content.trim())) {
+      setSkillPickerOpen(true)
+      return
+    }
+    const targetId = currentThreadTargetId ?? runtimeAgents.targetId
+    if (!targetId) return
+    if (!currentThreadId && !canSubmitNewRuntimeMessage) {
+      setMessage(runtimeAgents.reason || t('chat:selectAssistant'))
+      return
+    }
+    // 普通附件仍在解析时会先上传截图再中止发送，留下无法撤回的远端文件。
+    if (useChatAttachments.getState().getAttachments(attachmentsKey).some(item => !item.screenshot && (item.error || (!item.filePath && !item.runtimeFileGrantId)))) {
+      setMessage(t('chat:retryFailedAttachments'))
+      return
+    }
+    const snapshot = draftSnapshot.current
+    const assertActive = () => {
+      if (!useRuntimeStore.getState().capabilities?.sessionAttachments) {
+        throw new LocalizedOperationError('chat:screenshotSendUnsupported')
+      }
+      const current = draftSnapshot.current
+      if (!mounted.current || (sendingScreenshots && !screenshotEnabledRef.current) || !current.runtimeEnabled ||
+        current.runtimeEpoch !== snapshot.runtimeEpoch || current.runtimeId !== snapshot.runtimeId ||
+        current.currentThreadId !== snapshot.currentThreadId || current.currentThreadTargetId !== snapshot.currentThreadTargetId ||
+        (!currentThreadId && current.selectedAgentId !== snapshot.selectedAgentId)) {
+        throw new LocalizedOperationError('chat:agentTargetSwitched')
+      }
+    }
+    screenshotSending.current = true
+    setScreenshotBusy(true)
+    setPendingScreenshotSend(false)
+    let key = attachmentsKey
+    try {
+      const existingSessionId = pendingDrafts.find(item => item.screenshotSessionId)?.screenshotSessionId
+      if (pendingDrafts.some(item => item.screenshotSessionId && item.screenshotSessionId !== existingSessionId) ||
+        (currentThreadId && existingSessionId && existingSessionId !== currentThreadId)) {
+        throw new LocalizedOperationError('chat:agentTargetSwitched')
+      }
+      let sessionId = currentThreadId
+      let rebind = false
+      if (!sessionId) {
+        if (existingSessionId) {
+          sessionId = existingSessionId
+          const thread = useThreads.getState().threads[existingSessionId]
+          const agentId = thread?.metadata?.agentId
+          if (thread?.metadata?.targetId !== targetId || typeof agentId !== 'string' || !agentId) {
+            throw new LocalizedOperationError('chat:screenshotBindingUnconfirmed')
+          }
+          if (agentId !== selectedAgentId) {
+            if (pendingDrafts.some(item => !item.screenshot)) throw new LocalizedOperationError('chat:agentTargetSwitched')
+            if (retryContent !== undefined) throw new LocalizedOperationError('chat:screenshotUnknownLocked')
+            rebind = true
+            sessionId = undefined
+          }
+        }
+        if (!sessionId) {
+          // 先创建但不选择：上传失败保留当前草稿，重试仍用同一个会话。
+          const thread = await serviceHub.threads().createThread({
+            id: generateId(), title: prompt.trim() || t('common:newThread'), updated: Date.now() / 1000,
+            model: { id: runtimeAgents.selected!.id, provider: 'runtime' }, metadata: { targetId, agentId: runtimeAgents.selected!.id },
+          }).catch(cause => { throw operationFailure('chat:conversationCreateFailed', cause) })
+          assertActive()
+          if (thread.metadata?.targetId !== targetId || thread.metadata?.agentId !== selectedAgentId) {
+            throw new LocalizedOperationError('chat:screenshotBindingUnconfirmed')
+          }
+          sessionId = thread.id
+          useThreads.getState().setThreads([thread, ...Object.values(useThreads.getState().threads)])
+        }
+      }
+      assertActive()
+      const sendingDraftIds = new Set(pendingDrafts.map(draft => draft.id))
+      setAttachmentsForThread(key, current => current.map(item => sendingDraftIds.has(item.id!) ? {
+        ...item, screenshotSessionId: sessionId,
+        ...(rebind ? { filePath: undefined, previewUrl: undefined, runtimeFileType: undefined,
+          runtimeFileGrantId: undefined, processed: false, error: undefined } : {}),
+      } : item))
+      let prepared: Attachment[] = []
+      const currentIds = () => new Set(useChatAttachments.getState().getAttachments(key).map(item => item.id))
+      const retryBatch = retryContent !== undefined
+      for (const attachment of useChatAttachments.getState().getAttachments(key)) {
+        assertActive()
+        // 未知回执重试只复用原批次附件：回执后新加的截图与普通附件都留给下一条消息，
+        // 否则会话层按原 messageId 复用旧附件集合，新加附件会既没发出又被当成已发送清掉。
+        if (retryBatch && attachment.unknownRetryContent === undefined) continue
+        if ((attachment.screenshot && attachment.submitted) || !sendingDraftIds.has(attachment.id!)) continue
+        if (!currentIds().has(attachment.id)) continue
+        if (attachment.filePath) { prepared.push(attachment); continue }
+        if (legacyStreamingNow()) {
+          toast.info(t('chat:waitForAnswerBeforeAttachments'))
+          return
+        }
+        const grant = attachment.screenshot
+          ? await invoke<RuntimeAttachmentGrant>('runtime_session_attachment_grant_screenshot', {
+              sessionId, expectedTargetId: targetId, path: attachment.path,
+            })
+          : { grantId: attachment.runtimeFileGrantId! }
+        assertActive()
+        if (legacyStreamingNow()) {
+          toast.info(t('chat:waitForAnswerBeforeAttachments'))
+          return
+        }
+        let uploadStarted = false
+        if (!attachment.screenshot) setAttachmentsForThread(key, current => current.map(item => item.id === attachment.id ? { ...item, processing: true } : item))
+        const uploaded = await withRuntimeController(() => {
+          assertActive()
+          uploadStarted = true
+          return invoke<{ filePath: string; fileName: string; fileType: string; previewUrl?: string }>(
+            'runtime_session_attachment_upload', { sessionId, grantId: grant.grantId, expectedTargetId: targetId },
+          )
+        }).catch(cause => {
+          // 上传前就失败（目标切换/授权失效）保留上层已本地化的原文。
+          if (!uploadStarted) throw cause
+          const failure = operationFailure('common:attachmentErrors.uploadFailed', cause)
+          setAttachmentsForThread(key, current => current.map(item => item.id === attachment.id ? {
+            ...item, processing: false,
+            ...(!item.screenshot ? { error: failureSummary(failure), ...(uploadStarted ? { runtimeFileGrantId: undefined } : {}) } : {}),
+          } : item))
+          throw failure
+        })
+        if (attachment.screenshot) assertActive()
+        const next = { ...attachment, filePath: uploaded.filePath, name: uploaded.fileName,
+          type: uploaded.fileType === 'image' ? 'image' as const : uploaded.fileType === 'video' ? 'video' as const : 'document' as const,
+          previewUrl: uploaded.previewUrl, runtimeFileType: uploaded.fileType, processing: false, processed: true, error: undefined, screenshotSessionId: sessionId }
+        prepared.push(next)
+        setAttachmentsForThread(key, current => current.map(item => item.id === attachment.id ? next : item))
+        assertActive()
+      }
+      assertActive()
+      const activeIds = currentIds()
+      prepared = prepared.filter(item => activeIds.has(item.id))
+      // 截图确认发送沿用普通附件的发送不变量：未完成或失败的附件不能被静默丢弃。
+      if (prepared.some(item => item.error || !item.filePath)) {
+        setMessage(t('chat:retryFailedAttachments'))
+        return
+      }
+      if (onSubmit) {
+        // unknown 重试会发送旧批次原文；不能顺手清掉用户为下一批输入的新正文。
+        const outcome = await handleSendMessage(content, prepared, retryBatch ? null : promptSnapshot)
+        if (outcome === true || outcome && typeof outcome === 'object') {
+          const acceptedPaths = outcome === true ? undefined : new Set(outcome.attachmentFilePaths)
+          const acceptedDrafts = pendingDrafts.filter(draft => draft.screenshot && (!acceptedPaths || prepared.some(item =>
+            item.id === draft.id && item.filePath && acceptedPaths.has(item.filePath))))
+          const sentIds = new Set(acceptedDrafts.map(draft => draft.id))
+          setAttachmentsForThread(key, current => current.map(item =>
+            sentIds.has(item.id) ? { ...item, submitted: true, screenshotPendingMessageId: undefined, unknownRetryContent: undefined } : item))
+          let cleanupFailure: unknown
+          for (const draft of acceptedDrafts) {
+            if (!useChatAttachments.getState().getAttachments(key).some(item => item.id === draft.id)) continue
+            try {
+              await discardScreenshotDraft(draft)
+              setAttachmentsForThread(key, current => current.filter(item => item.id !== draft.id))
+            } catch (cause) {
+              cleanupFailure ??= cause
+            }
+          }
+          if (cleanupFailure && mounted.current) setMessage(operationFailure('chat:screenshotCleanupFailed', cleanupFailure))
+        } else if (outcome === 'unknown') {
+          // 草稿本身保存重试原文：导航/重建后仍能复用原内容与 messageId，避免重复提交。
+          const retryIds = new Set(prepared.map(item => item.id))
+          setAttachmentsForThread(key, current => current.map(item =>
+            retryIds.has(item.id) ? { ...item, unknownRetryContent: content } : item))
+        } else if (outcome === false) {
+          // 仅明确未提交时允许下次按当前输入重新开始。
+          const retryIds = new Set(prepared.map(item => item.id))
+          setAttachmentsForThread(key, current => current.map(item =>
+            retryIds.has(item.id) ? { ...item, unknownRetryContent: undefined } : item))
+        }
+      } else {
+        key = JSON.stringify([targetId, sessionId])
+        const messageId = crypto.randomUUID()
+        const nextDraft = usePrompt.getState()
+        const preserveDraft = nextDraft.prompt !== promptSnapshot.prompt || nextDraft.draftToken !== promptSnapshot.draftToken
+        if (preserveDraft) localStorage.setItem(`bibit:session-draft:${key}`, JSON.stringify({ content: nextDraft.prompt, draftToken: nextDraft.draftToken }))
+        sessionStorage.setItem(`${SESSION_STORAGE_PREFIX.INITIAL_MESSAGE}${sessionId}`, JSON.stringify({
+          targetId, sessionId, messageId, text: content,
+          preserveDraft,
+          skillIds: selectedSkills.map(skill => skill.id),
+          files: prepared.flatMap(item => item.filePath ? [{ filePath: item.filePath, fileName: item.name, fileType: item.runtimeFileType }] : []),
+        }))
+        const sentIds = new Set(prepared.map(item => item.id))
+        setAttachmentsForThread(key, current => [
+          ...current.filter(item => !sentIds.has(item.id)),
+          ...prepared.map(item => item.screenshot ? { ...item, submitted: true, screenshotPendingMessageId: messageId } : item),
+        ])
+        setAttachmentsForThread(attachmentsKey, current => current.filter(item => !sentIds.has(item.id)))
+        clearSubmittedPrompt(promptSnapshot)
+        router.navigate({ to: route.threadsDetail, params: { threadId: sessionId } })
+      }
+    } catch (cause) {
+      if (mounted.current) setMessage(
+        isOperationFailure(cause) ? cause : operationFailure('common:attachmentErrors.uploadFailed', cause)
+      )
+    } finally {
+      screenshotSending.current = false
+      if (mounted.current) setScreenshotBusy(false)
+    }
+  }
+
+  const ackScreenshotNotice = async () => {
+    try {
+      await invoke('desktop_integration_ack_screenshot_notice')
+      setScreenshotNoticeSeen(true)
+    } catch (cause) { setMessage(operationFailure('chat:screenshotNoticeSaveFailed', cause)) }
+  }
+
+  useEffect(() => {
+    if (!isPlatformTauri()) return
+    let disposed = false
+    let version = 0
+    let unlisten: (() => void) | undefined
+    const readSettings = async () => {
+      const requestVersion = ++version
+      // 核实期间暂停截图和发送，不清理已有草稿。
+      screenshotEnabledRef.current = false
+      setScreenshotEnabled(false)
+      try {
+        const status = await invoke<{ screenshot: { noticeSeen: boolean; enabled: boolean } }>('desktop_integration_status')
+        if (disposed || requestVersion !== version) return
+        setScreenshotNoticeSeen(status.screenshot.noticeSeen)
+        screenshotEnabledRef.current = status.screenshot.enabled
+        setScreenshotEnabled(status.screenshot.enabled)
+        if (!status.screenshot.enabled) setPendingScreenshotSend(false)
+      } catch { /* 无法核实时保持暂停，下一次设置事件重试。 */ }
+    }
+    void listen('screenshot-settings-changed', () => {
+      if (!disposed) void readSettings()
+    }).then(off => { if (disposed) off(); else unlisten = off }).catch(console.error)
+    void readSettings()
+    return () => { disposed = true; unlisten?.() }
+  }, [])
+
   const handleRemoveAttachment = async (indexToRemove: number) => {
     const attachmentToRemove = attachments[indexToRemove]
+    if (!attachmentToRemove) return
 
     const isRuntimeAttachment =
       runtimeEnabled && attachmentToRemove?.runtime === true
 
     if (isRuntimeAttachment) {
-      // A runtime attachment is either fully uploaded (has a resourceId) or
-      // failed. When it fully uploaded we delete the backend resource; when it
-      // failed there is no backend resource to clean up, so we just drop the
-      // local chip. Never route this through the vector-DB document deletion.
-      if (attachmentToRemove?.resourceId && currentThreadId && currentThreadTargetId) {
-        try {
-          await withRuntimeController(() => invoke('runtime_session_attachment_delete', {
-            sessionId: currentThreadId,
-            resourceId: attachmentToRemove.resourceId,
-            expectedTargetId: currentThreadTargetId,
-          }))
-        } catch (cause) {
-          setMessage(describeRuntimeCommandError(cause))
-          return
-        }
-      } else if (attachmentToRemove?.runtimeFileGrantId && currentThreadId && currentThreadTargetId) {
+      // A runtime attachment is either fully uploaded (has a filePath) or
+      // failed. Uploaded bytes stay in the Runtime workspace (there is no
+      // delete endpoint), so removal is a local chip drop; when it failed there
+      // is no upload to clean up either. Never route this through the vector-DB
+      // document deletion.
+      const targetId = currentThreadTargetId ?? runtimeAgents.targetId
+      if (!attachmentToRemove?.filePath && attachmentToRemove?.runtimeFileGrantId && targetId) {
         try {
           await invoke('runtime_session_attachment_discard', {
-            sessionId: currentThreadId,
+            sessionId: currentThreadId ?? NEW_THREAD_ATTACHMENT_KEY,
             grantId: attachmentToRemove.runtimeFileGrantId,
-            expectedTargetId: currentThreadTargetId,
+            expectedTargetId: targetId,
           })
         } catch (cause) {
-          setMessage(describeRuntimeCommandError(cause))
-          return
+          setMessage(operationFailure('common:attachmentErrors.removeFailed', cause))
+          if (!cause || typeof cause !== 'object' || (cause as { code?: string }).code !== 'session_conflict') return
         }
       }
       // Fall through to drop the local chip for failed runtime attachments.
@@ -1286,14 +1693,14 @@ const ChatInput = memo(function ChatInput({
       } catch (error) {
         console.error('Failed to delete attachment from backend:', error)
         toast.error(t('chat:removeAttachmentFailed'), {
-          description: error instanceof Error ? error.message : String(error),
+          description: failureSummary(operationFailure('common:attachmentErrors.removeFailed', error)),
         })
         return
       }
     }
 
     setAttachmentsForThread(attachmentsKey, (prev) =>
-      prev.filter((_, index) => index !== indexToRemove)
+      prev.filter(item => attachmentToRemove.id ? item.id !== attachmentToRemove.id : item !== attachmentToRemove)
     )
   }
 
@@ -1468,8 +1875,7 @@ const ChatInput = memo(function ChatInput({
                 prev.filter((a) => !matchImg(a))
               )
               toast.error(t('chat:imageIngestFailed', { name: img.name }), {
-                description:
-                  error instanceof Error ? error.message : String(error),
+                description: failureSummary(operationFailure('common:attachmentErrors.ingestImageFailed', error)),
               })
             } finally {
               setFileIngestProgress({
@@ -1650,7 +2056,7 @@ const ChatInput = memo(function ChatInput({
       try {
         const selected = await serviceHub.dialog().open({
           multiple: true,
-          filters: [{ name: 'Audio', extensions: ['wav', 'mp3'] }],
+          filters: [{ name: t('common:fileCategory.audio'), extensions: ['wav', 'mp3'] }],
         })
         if (selected) {
           const paths = Array.isArray(selected) ? selected : [selected]
@@ -1669,7 +2075,7 @@ const ChatInput = memo(function ChatInput({
             } catch (error) {
               console.error('Failed to read audio file:', error)
               toast.error(t('chat:readAudioFailed'), {
-                description: error instanceof Error ? error.message : String(error),
+                description: failureSummary(operationFailure('common:attachmentErrors.readFailed', error)),
               })
             }
           }
@@ -1784,7 +2190,7 @@ const ChatInput = memo(function ChatInput({
       try {
         const selected = await serviceHub.dialog().open({
           multiple: true,
-          filters: [{ name: 'Video', extensions: VIDEO_EXTS }],
+          filters: [{ name: t('common:fileCategory.video'), extensions: VIDEO_EXTS }],
         })
         if (selected) {
           const paths = Array.isArray(selected) ? selected : [selected]
@@ -1802,7 +2208,7 @@ const ChatInput = memo(function ChatInput({
             } catch (error) {
               console.error('Failed to read video file:', error)
               toast.error(t('chat:readVideoFailed'), {
-                description: error instanceof Error ? error.message : String(error),
+                description: failureSummary(operationFailure('common:attachmentErrors.readFailed', error)),
               })
             }
           }
@@ -1825,7 +2231,7 @@ const ChatInput = memo(function ChatInput({
           multiple: true,
           filters: [
             {
-              name: 'Images',
+              name: t('common:fileCategory.images'),
               extensions: ['jpg', 'jpeg', 'png'],
             },
           ],
@@ -1863,8 +2269,7 @@ const ChatInput = memo(function ChatInput({
             } catch (error) {
               console.error('Failed to read file:', error)
               toast.error(t('chat:readFileFailed'), {
-                description:
-                  error instanceof Error ? error.message : String(error),
+                description: failureSummary(operationFailure('common:attachmentErrors.readFailed', error)),
               })
             }
           }
@@ -2096,8 +2501,6 @@ const ChatInput = memo(function ChatInput({
     // If hasMmproj is false or no images found, allow normal text pasting to continue
   }
 
-  const isStreaming = chatStatus === 'submitted' || chatStatus === 'streaming'
-
   return (
     <div className="relative" data-surface={surface}>
       <div className="relative">
@@ -2142,7 +2545,7 @@ const ChatInput = memo(function ChatInput({
                 ref={slashListRef}
                 id={slashListId}
                 role="listbox"
-                aria-label={token?.trigger === '@' ? t('chat:knowledgeBaseLabel') : t('chat:skillGroup')}
+                aria-label={t('chat:skillGroup')}
                 data-testid="slash-menu"
                 className="absolute bottom-full left-2 mb-2 z-30 w-80 max-w-[calc(100%-1rem)] max-h-72 overflow-y-auto rounded-xl border border-input bg-background shadow-lg"
               >
@@ -2154,7 +2557,7 @@ const ChatInput = memo(function ChatInput({
                 {!skillCatalog.loading && !skillCatalog.error && slashMatches.length === 0 && <div role="status" className="px-3 py-2 text-sm text-muted-foreground">{t('chat:noMatchingSkills')}</div>}
                 {slashMatches.map((item, index) => (
                   <Fragment key={`${item.kind}-${item.id}`}>
-                    {slashMatches[index - 1]?.kind !== item.kind && <div className="px-3 pt-2 pb-1 text-xs text-muted-foreground">{item.kind === 'skill' ? t('chat:skillGroup') : t('chat:knowledgeBaseLabel')}</div>}
+                    {index === 0 && <div className="px-3 pt-2 pb-1 text-xs text-muted-foreground">{t('chat:skillGroup')}</div>}
                     <button
                       id={`${slashListId}-${index}`}
                       type="button"
@@ -2169,21 +2572,114 @@ const ChatInput = memo(function ChatInput({
                     >
                       <span className="flex w-full items-center justify-between gap-2 text-sm font-medium">
                         <span className="truncate">{item.label}</span>
-                        {item.kind === 'skill' && selectedSkills.some(skill => skill.id === item.id) && <span className="shrink-0 text-xs text-muted-foreground">{t('chat:skillAdded')}</span>}
-                        {item.kind === 'knowledge' && enableKnowledge && <span className="shrink-0 text-xs text-muted-foreground">{t('chat:skillEnabled')}</span>}
+                        {selectedSkills.some(skill => skill.id === item.id) && <span className="shrink-0 text-xs text-muted-foreground">{t('chat:skillAdded')}</span>}
                       </span>
-                      {item.kind === 'knowledge' && <span className="line-clamp-2 text-xs text-muted-foreground">{item.description}</span>}
-                      {item.kind === 'skill' && item.hint && <span className="line-clamp-2 text-xs text-muted-foreground">{item.hint}</span>}
+                      {item.hint && <span className="line-clamp-2 text-xs text-muted-foreground">{item.hint}</span>}
                     </button>
                   </Fragment>
                 ))}
               </div>
             )}
-            {attachments.length > 0 && (
+            {screenshotDrafts.length > 0 && (
+              <div className={cn('flex flex-col gap-2 p-2 pb-0', surface === 'overlay' && 'max-h-40 overflow-y-auto overscroll-contain')} data-testid="screenshot-drafts">
+                {!screenshotNoticeSeen && (
+                  <div className="flex items-start gap-2 rounded-lg bg-muted/60 p-2 text-xs text-muted-foreground">
+                    <span className="flex-1">{t('chat:screenshotNotice')}</span>
+                    <Button
+                      variant="link"
+                      size="sm"
+                      className="h-auto p-0"
+                      onClick={ackScreenshotNotice}
+                    >
+                      {t('chat:screenshotNoticeAck')}
+                    </Button>
+                  </div>
+                )}
+                {retryScreenshotDrafts.length > 0 && (
+                  <p className="text-xs text-muted-foreground">{t('chat:screenshotUnknownLocked')}</p>
+                )}
+                {pendingScreenshotSend && (
+                  <div className="flex flex-col gap-2 rounded-lg border border-destructive/30 p-2 text-xs">
+                    <div>
+                      <div className="font-medium">
+                        {t('chat:screenshotCloudConfirmTitle')}
+                      </div>
+                      <div className="mt-1 text-muted-foreground">
+                        {t('chat:screenshotCloudConfirmDesc', {
+                          count: screenshotSendDrafts.length,
+                        })}
+                      </div>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <Button
+                        variant="link"
+                        size="sm"
+                        onClick={() => setPendingScreenshotSend(false)}
+                      >
+                        {t('common:cancel')}
+                      </Button>
+                      <Button size="sm" disabled={!runtimeAttachmentsEnabled || screenshotBusy || !screenshotNoticeSeen || sendableScreenshotDrafts.length === 0 || (choosingAgent && !canSubmitNewRuntimeMessage)} onClick={() => void sendAttachmentDrafts()}>
+                        {t('chat:screenshotCloudConfirm')}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-3">
+                  {screenshotDrafts.map(draft => (
+                    <div key={draft.path} className="relative">
+                      <div className="relative size-14 overflow-hidden rounded-xl border">
+                        <img
+                          className="h-full w-full object-cover"
+                          src={draft.path ? convertFileSrc(draft.path) : draft.previewUrl}
+                          alt={draft.name}
+                        />
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="icon"
+                        className="absolute -top-1 -right-1 size-5 rounded-full p-0"
+                        aria-label={t('chat:screenshotRemove')}
+                        disabled={screenshotBusy || draft.screenshotPendingMessageId !== undefined || (!draft.submitted && draft.unknownRetryContent !== undefined)}
+                        onClick={() => void removeScreenshotDraft(draft)}
+                      >
+                        <IconX size={12} />
+                      </Button>
+                      <Button variant="link" size="sm" className="h-auto px-0 py-1 text-xs" disabled={!runtimeAttachmentsEnabled || screenshotBusy || draft.screenshotPendingMessageId !== undefined || (!draft.submitted && draft.unknownRetryContent !== undefined)}
+                        aria-label={t('chat:screenshotReplace')} onClick={() => void handleCaptureScreenshot(draft)}>
+                        {t('chat:screenshotReplace')}
+                      </Button>
+                    </div>
+                  ))}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!runtimeAttachmentsEnabled || screenshotBusy || screenshotDrafts.length >= MAX_SCREENSHOT_DRAFTS}
+                    onClick={() => void handleCaptureScreenshot()}
+                  >
+                    {t('chat:screenshotRetake')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    data-testid="screenshot-send"
+                    disabled={!runtimeAttachmentsEnabled || screenshotBusy || !screenshotNoticeSeen || sendableScreenshotDrafts.length === 0 || (choosingAgent && !canSubmitNewRuntimeMessage)}
+                    onClick={() => { if (runtimeAttachmentsEnabled) setPendingScreenshotSend(true) }}
+                  >
+                    {t('chat:screenshotSend')}
+                  </Button>
+                </div>
+                {screenshotDrafts.length >= MAX_SCREENSHOT_DRAFTS && (
+                  <span className="text-xs text-muted-foreground">
+                    {t('chat:screenshotLimit')}
+                  </span>
+                )}
+              </div>
+            )}
+            {attachments.some(item => !item.screenshot) && (
               <div className="flex flex-col gap-2 p-2 pb-0">
                 <div className="flex gap-3 items-center">
                   {attachments
                     .map((att, idx) => ({ att, idx }))
+                    .filter(({ att }) => !att.screenshot)
                     .map(({ att, idx }) => {
                       const isImage = att.type === 'image'
                       const isAudio = att.type === 'audio'
@@ -2208,10 +2704,10 @@ const ChatInput = memo(function ChatInput({
                                   'flex items-center justify-center'
                                 )}
                               >
-                                {isImage && att.dataUrl ? (
+                                {isImage && (att.dataUrl || att.previewUrl) ? (
                                   <img
                                     className="object-cover w-full h-full"
-                                    src={att.dataUrl}
+                                    src={att.dataUrl ?? att.previewUrl}
                                     alt={`${att.name}`}
                                   />
                                 ) : isAudio ? (
@@ -2464,72 +2960,91 @@ const ChatInput = memo(function ChatInput({
                 className
               )}
             />
-            {submitBusy && enableKnowledge && <p role="status" className="px-4 pb-1 text-xs text-muted-foreground">{t('chat:knowledgeRetrievingHint', { name: KNOWLEDGE_BASE_NAME })}</p>}
           </div>
         </div>
 
         <div className="absolute z-20 bg-transparent bottom-0 w-full p-2 ">
-          <div className="flex justify-between items-center w-full">
+          <div className="flex min-w-0 w-full items-center gap-2">
             {choosingAgent && (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <button type="button" data-slot="agent-trigger" aria-label={t('chat:expertTriggerAria', { name: expertName })} className={cn('group/expert relative z-20 mr-1 flex h-8 max-w-[13rem] min-w-0 cursor-pointer items-center gap-2 rounded-full border bg-muted/40 px-2 text-xs font-medium transition-colors outline-none hover:bg-accent focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:bg-accent [&[data-state=open]_.expert-chevron]:rotate-180 [&[data-state=open]_.expert-chevron]:opacity-100', runtimeAgents.usingDefault ? 'border-border/60' : 'border-primary/30 bg-primary/10')} title={expertTooltip}>
-                    <ExpertBadge active={!runtimeAgents.usingDefault} />
-                    <span className={cn('truncate leading-normal', !runtimeAgents.selected && 'text-muted-foreground', !runtimeAgents.usingDefault && 'text-primary')}>{expertName}</span>
-                    <ChevronDown size={12} aria-hidden className="expert-chevron size-3 shrink-0 text-muted-foreground opacity-0 transition group-hover/expert:opacity-100" />
-                  </button>
-                </DropdownMenuTrigger>
+              <DropdownMenu modal={false} open={expertMenuOpen} onOpenChange={setExpertMenuOpen}>
+                <div className={cn(
+                  'group/expert relative z-20 mr-1 flex h-8 max-w-[13rem] min-w-0 shrink-0 items-stretch',
+                  runtimeAgents.usingDefault && 'w-8'
+                )}>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      data-slot="agent-trigger"
+                      aria-label={t('chat:expertTriggerAria', { name: expertName })}
+                      className={cn(
+                        'relative flex h-8 min-w-0 cursor-pointer items-center gap-2 text-xs font-medium transition-colors outline-none hover:bg-accent focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:bg-accent',
+                        runtimeAgents.usingDefault
+                          ? 'w-8 justify-center rounded-full border border-border/60 bg-muted/40 text-muted-foreground'
+                          : 'flex-1 rounded-l-full border border-r-0 border-border/60 bg-muted pl-2 pr-1 text-foreground/70'
+                      )}
+                      title={expertTooltip}
+                    >
+                      {/* 非默认专家标签用中性色，图标保留但不再用主题绿色。 */}
+                      <ExpertBadge active={false} />
+                      {!runtimeAgents.usingDefault && <span className="truncate leading-normal">{expertName}</span>}
+                    </button>
+                  </DropdownMenuTrigger>
+                  {!runtimeAgents.usingDefault && (
+                    <button
+                      type="button"
+                      data-testid="agent-reset"
+                      aria-label={t('chat:expertUseDefault')}
+                      title={t('chat:expertUseDefault')}
+                      onClick={(event) => {
+                        runtimeAgents.useDefault()
+                        setExpertMenuOpen(false)
+                        event.currentTarget.parentElement
+                          ?.querySelector<HTMLButtonElement>('[data-slot="agent-trigger"]')
+                          ?.focus()
+                      }}
+                      className="flex size-8 shrink-0 items-center justify-center rounded-r-full border border-l-0 border-border/60 bg-muted text-foreground/70 transition-colors hover:bg-accent focus-visible:z-10 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                    >
+                      <IconX size={13} aria-hidden />
+                    </button>
+                  )}
+                </div>
                 <DropdownMenuContent align="start" side="top" sideOffset={8} className="w-64 rounded-xl p-1.5 shadow-lg">
                   <div className="px-2 pb-1.5 pt-1 text-[11px] font-medium text-muted-foreground">{t('chat:expertPickerTitle')}</div>
                   {runtimeAgents.experts.length === 0 && <p className="px-2 pb-2 text-xs text-muted-foreground">{t('chat:expertPickerEmpty')}</p>}
                   {runtimeAgents.experts.map(agent => (
-                    <DropdownMenuItem key={agent.id} disabled={!agent.available && agent.unavailableReason !== 'agent_model_required'} onSelect={() => runtimeAgents.select(agent.id)} className="gap-2.5 rounded-lg px-2 py-2">
+                    <DropdownMenuItem key={agent.id} disabled={!canSelectRuntimeAgent(agent)} onSelect={() => runtimeAgents.select(agent.id)} className="gap-2.5 rounded-lg px-2 py-2">
                       <ExpertBadge active={runtimeAgents.selected?.id === agent.id} />
                       <span className="flex min-w-0 flex-1 flex-col items-start">
                         <span className="w-full truncate text-[13px] font-medium leading-tight">{agentLabel(agent)}</span>
-                        {!agent.available && <span className="w-full truncate text-[11px] leading-tight text-muted-foreground">{agent.unavailableReason === 'agent_model_required' ? t('chat:agentModelRequired') : agent.unavailableReason || t('common:unavailable')}</span>}
+                        {!agent.available && <span className="w-full truncate text-[11px] leading-tight text-muted-foreground">{agent.unavailableReason === 'global_model_required' ? t('chat:globalModelRequired') : agent.unavailableReason === 'agent_model_required' ? t('chat:agentModelRequired') : agent.unavailableReason || t('common:unavailable')}</span>}
                       </span>
                       <Check aria-hidden className={cn('size-4 shrink-0 text-primary', runtimeAgents.selected?.id !== agent.id && 'invisible')} />
                     </DropdownMenuItem>
                   ))}
-                  {runtimeAgents.defaultAgent && (
-                    <>
-                      <DropdownMenuSeparator className="my-1.5" />
-                      <DropdownMenuItem disabled={runtimeAgents.usingDefault} onSelect={runtimeAgents.useDefault} className="gap-2.5 rounded-lg px-2 py-2">
-                        <ExpertBadge active={runtimeAgents.usingDefault} />
-                        <span className="flex min-w-0 flex-1 flex-col items-start">
-                          <span className="w-full truncate text-[13px] font-medium leading-tight">{agentLabel(runtimeAgents.defaultAgent)}</span>
-                          <span className="w-full truncate text-[11px] leading-tight text-muted-foreground">{t('chat:expertUseDefault')}</span>
-                        </span>
-                        <Check aria-hidden className={cn('size-4 shrink-0 text-primary', !runtimeAgents.usingDefault && 'invisible')} />
-                      </DropdownMenuItem>
-                    </>
-                  )}
                   <DropdownMenuSeparator className="my-1.5" />
                   <DropdownMenuItem onSelect={runtimeAgents.refresh} className="rounded-lg px-2 py-1.5 text-xs text-muted-foreground">{t('chat:refreshAgents')}</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
-            <div className="px-1 flex items-center gap-1 flex-1 min-w-0">
+            <div className="px-1 flex items-center gap-1 flex-1 min-w-12">
               <div
                 className={cn(
-                  'px-1 flex items-center w-full gap-1',
+                  'flex w-full min-w-0 items-center gap-1 overflow-x-auto overscroll-x-contain',
                   isStreaming && 'opacity-50 pointer-events-none'
                 )}
+                data-testid="chat-input-tool-actions"
               >
                 {/* Dropdown for attachments — hidden in agent mode, and for
                     Runtimes that cannot accept attachments */}
                 {!effectiveAgentMode &&
                   (!runtimeEnabled || runtimeAttachmentsEnabled) && (
-                <DropdownMenu>
+                <DropdownMenu open={attachmentMenuOpen} onOpenChange={setAttachmentMenuOpen}>
                   <DropdownMenuTrigger asChild>
                     <Button
                       variant="secondary"
                       size="icon-sm"
                       className="rounded-full mr-2 mb-1"
-                      disabled={Boolean(runtimeAttachmentReason)}
-                      aria-label={runtimeAttachmentReason || t('chat:addAttachment')}
-                      title={runtimeAttachmentReason || undefined}
+                      aria-label={t('chat:addAttachment')}
                     >
                       <PlusIcon size={18} className="text-muted-foreground" />
                     </Button>
@@ -2574,6 +3089,13 @@ const ChatInput = memo(function ChatInput({
                           accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo,.mp4,.mov,.webm,.mkv,.avi,.m4v"
                           onChange={handleVideoFileChange}
                         />
+                      </DropdownMenuItem>
+                    )}
+                    {/* 截图走桌面选区工具，结果作为普通附件进入当前会话 */}
+                    {isPlatformTauri() && runtimeEnabled && screenshotEnabled && SCREENSHOT_SURFACES.includes(currentWindowSurface()) && (
+                      <DropdownMenuItem onClick={() => void handleCaptureScreenshot()}>
+                        <IconScreenshot size={18} className="text-muted-foreground" />
+                        <span>{t('chat:captureScreenshot')}</span>
                       </DropdownMenuItem>
                     )}
                     {/* RAG document attachments - desktop-only via dialog; shown when feature enabled */}
@@ -2713,36 +3235,6 @@ const ChatInput = memo(function ChatInput({
                     </Tooltip>
                   ))}
 
-                {runtimeEnabled && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className={cn('rounded-sm', enableKnowledge && 'bg-primary/10 ring-1 ring-primary/40')}
-                        onClick={() => setEnableKnowledge(!enableKnowledge)}
-                        aria-pressed={enableKnowledge}
-                        aria-label={enableKnowledge ? t('chat:knowledgeEnabledAria', { name: KNOWLEDGE_BASE_NAME }) : t('chat:enableKnowledgeAria', { name: KNOWLEDGE_BASE_NAME })}
-                      >
-                        <BookOpen
-                          size={18}
-                          aria-hidden
-                          className={cn('text-muted-foreground', enableKnowledge && 'text-primary')}
-                        />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>
-                      <p>{enableKnowledge ? t('chat:knowledgeInUseTooltip', { name: KNOWLEDGE_BASE_NAME }) : t('chat:enableKnowledgeAria', { name: KNOWLEDGE_BASE_NAME })}</p>
-                    </TooltipContent>
-                  </Tooltip>
-                )}
-
-                {runtimeEnabled && enableKnowledge && (
-                  <span className="mr-1 inline-flex shrink-0 items-center rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
-                    {KNOWLEDGE_BASE_NAME}
-                  </span>
-                )}
-
                 {/* Agent mode toggle hidden — kept as dead code for future use */}
                 {false && isAgentMode && (
                   <Tooltip>
@@ -2795,7 +3287,7 @@ const ChatInput = memo(function ChatInput({
                     <TooltipContent>
                       <p>
                         {webSearchEnabled
-                          ? t('common:web_search') + ' (Active)'
+                          ? t('common:webSearchActive', { label: t('common:web_search') })
                           : t('common:web_search')}
                       </p>
                     </TooltipContent>
@@ -2805,7 +3297,7 @@ const ChatInput = memo(function ChatInput({
               </div>
             </div>
 
-            <div className="ml-auto flex items-center gap-2">
+            <div className="ml-auto flex shrink-0 items-center gap-2" data-testid="chat-input-send-actions">
               {tokenCounterVisible && tokenCounterCompact && (
                 <div className="flex-1 flex justify-center">
                   <TokenCounter messages={threadMessages || []} compact={true} />
@@ -2842,7 +3334,7 @@ const ChatInput = memo(function ChatInput({
                 <Button
                   variant="default"
                   size="icon-sm"
-                  disabled={submitBusy || (!prompt.trim() && !hasSendableMedia) || ingestingAny || (choosingAgent && (!runtimeAgents.selected || runtimeAgents.modelRequired))}
+                  disabled={submitBusy || screenshotBusy || (!prompt.trim() && !hasSendableMedia) || ingestingAny || (choosingAgent && !canSubmitNewRuntimeMessage)}
                   data-test-id="send-message-button"
                   onClick={() => handleSendMessage(prompt)}
                   className="rounded-full mr-1 mb-1"
@@ -2865,7 +3357,7 @@ const ChatInput = memo(function ChatInput({
       {message && (
         <div className="-mt-0.5 mx-2 pb-2 px-3 pt-1.5 rounded-b-lg text-xs text-destructive transition-all duration-200 ease-in-out">
           <div className="flex items-center gap-1 justify-between">
-            {message}
+            {typeof message === 'string' ? message : failureSummary(message)}
             <IconX
               className="size-3 text-muted-foreground cursor-pointer"
               onClick={() => {

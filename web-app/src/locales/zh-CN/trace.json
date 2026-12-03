@@ -46,6 +46,10 @@
     "generic": "{{name}}",
     "unknown": "工具"
   },
+  "toolStatus": {
+    "runCancelled": "任务已取消",
+    "runEndedBeforeCompletion": "任务在工具完成前结束"
+  },
   "group": {
     "working": "正在工作 · 第 {{index}} 步 · {{action}}",
     "workingReasoning": "正在思考 · 第 {{index}} 步",
@@ -77,6 +81,23 @@
     "follow": "回到最新内容"
   },
   "diagnostic": {
+    "hermes_not_found": "未安装 Hermes。",
+    "hermes_check_failed": "无法检查 Hermes 安装状态。",
+    "hermes_start_failed": "无法启动 Hermes。",
+    "acp_initialize_failed": "无法初始化智能体连接。",
+    "acp_protocol_error": "智能体返回了无法处理的响应。",
+    "acp_capability_missing": "智能体不支持此操作。",
+    "session_create_failed": "无法创建会话，请重试。",
+    "session_conflict": "会话已在其他地方发生变化，请刷新后重试。",
+    "run_conflict": "此会话已有一项任务正在运行。",
+    "TOKEN_BUDGET_EXCEEDED": "此会话已达到令牌用量上限。",
+    "permission_expired": "此审批请求已过期。",
+    "cancel_timeout": "运行时未能及时确认取消。",
+    "read_timeout": "运行时响应超时，请重试。",
+    "controller_busy": "其他客户端正在使用此工作台，请在它完成后重试。",
+    "controller_required": "请先连接此工作台，再重试。",
+    "process_exited": "运行时进程意外退出。",
+    "internal_error": "运行时未能完成请求，请重试。",
     "run_failed": "任务执行失败，已保留收到的内容。",
     "run_cancelled": "任务已停止。",
     "worker_rpc_error": "运行时工作进程异常，本轮未能完成。",
@@ -88,7 +109,9 @@
     "provider_connection_failed": "无法连接到模型服务。",
     "run_incomplete": "上一轮任务未正常结束，已保留收到的内容。",
     "run_interrupted": "任务在完成前被中断。",
-    "TOKEN_BUDGET_APPROVAL_TIMEOUT": "配额审批超时，本轮已中止。"
+    "TOKEN_BUDGET_APPROVAL_TIMEOUT": "配额审批超时，本轮已中止。",
+    "model_recovery_exhausted": "自动恢复未能完成本轮任务。已完成的步骤和文件仍保留，可在当前会话继续处理。",
+    "worker_oom_killed": "运行时工作进程因内存不足被终止，本轮未能完成。"
   },
   "diagnosticDetails": "详情",
   "diagnosticField": {

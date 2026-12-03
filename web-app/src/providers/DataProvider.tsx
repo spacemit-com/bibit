@@ -263,19 +263,30 @@ export function DataProvider() {
     // A late (or re-)registration re-arms the fetch even after the bounded
     // retries above are exhausted, e.g. when extension setup itself failed
     // and only recovers later.
+    const rearm = () => {
+      if (cancelled) return
+      attempt = 0
+      clearTimeout(timer)
+      load()
+    }
     const unsubscribe = ExtensionManager.getInstance().onRegistrationChange(
-      () => {
-        if (cancelled) return
-        attempt = 0
-        clearTimeout(timer)
-        load()
-      }
+      rearm
     )
+    // The gateway assigns the epoch while the runtime is checking and reuses it
+    // when the same start reaches ready, so a slow cold start that outlives the
+    // retries above leaves the same epoch in a non-ready state. Reading the
+    // session list is rejected until ready, and no epoch change follows, so the
+    // list would stay empty until the user sends a message. Re-arm once when
+    // the epoch becomes ready.
+    const unsubscribeStatus = useRuntimeStore.subscribe((state, previous) => {
+      if (state.status === 'ready' && previous.status !== 'ready') rearm()
+    })
     load()
     return () => {
       cancelled = true
       clearTimeout(timer)
       unsubscribe()
+      unsubscribeStatus()
     }
   }, [
     navigate,

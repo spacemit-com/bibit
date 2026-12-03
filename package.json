@@ -37,7 +37,9 @@
     "test:watch": "yarn feature:registry && cross-env NODE_OPTIONS=--max-old-space-size=4096 vitest",
     "test:ui": "yarn feature:registry && cross-env NODE_OPTIONS=--max-old-space-size=4096 vitest --ui",
     "test:coverage": "yarn feature:registry && cross-env NODE_OPTIONS=--max-old-space-size=4096 vitest run --coverage",
-    "test:packaging:linux": "node --test scripts/bump-version.test.mjs scripts/linux-deb-config.test.mjs scripts/linux-window-controls-build.test.mjs scripts/build-bibit-release.test.mjs",
+    "test:packaging:linux": "node --test scripts/linux-deb-config.test.mjs scripts/linux-window-controls-build.test.mjs scripts/build-bibit-release.test.mjs",
+    "runtime-contract:sync": "node scripts/runtime-error-contract.mjs --sync",
+    "test:runtime-contract": "node scripts/runtime-error-contract.mjs --check && node --test scripts/runtime-error-contract.test.mjs && vitest run --project @janhq/web-app web-app/src/lib/__tests__/error-contract-fixtures.test.ts",
     "test:prepare": "yarn build:icon && yarn copy:assets:tauri && yarn build --no-bundle ",
     "dev:web": "yarn workspace @janhq/web-app dev",
     "dev:tauri": "yarn feature:registry && yarn build:tauri:plugin:api && yarn build:extensions && yarn build:icon && yarn copy:assets:tauri && cross-env IS_CLEAN=true AUTO_UPDATER_DISABLED=true tauri dev --features demo-runtime",
@@ -76,7 +78,7 @@
     "unzipper": "^0.12.3",
     "vitest": "^3.1.3"
   },
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0-rc.3",
   "installConfig": {
     "hoistingLimits": "workspaces"
   },

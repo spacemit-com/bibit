@@ -39,6 +39,20 @@ describe('TraceGroup', () => {
     expect(screen.getByText('row one')).toBeInTheDocument()
   })
 
+  it('falls back to the caller span when the group mounts after the run settled', () => {
+    // The trace cards are aggregated when the run ends, so this component often
+    // never sees `isStreaming`; without the caller span the summary would show a
+    // bare step count and BIT-TASK-05's duration would never reach the screen.
+    render(
+      <TraceGroup items={[done, done]} durationMs={5000}>
+        <p>row one</p>
+      </TraceGroup>
+    )
+    expect(screen.getByTestId('trace-group-header')).toHaveTextContent(
+      '已完成 2 步 · 用时 5 秒'
+    )
+  })
+
   it('announces the current step while the run is live, without opening itself', () => {
     render(
       <TraceGroup items={[done, running]} isStreaming>

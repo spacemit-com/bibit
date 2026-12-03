@@ -10,6 +10,25 @@ const compareText = (left, right) => (left < right ? -1 : left > right ? 1 : 0)
 const contributionKey = (featureId, contributionId) =>
   `${featureId}:${contributionId}`
 
+/**
+ * Mirrors `MAX_FEATURE_INTERACTIONS` in packages/feature-contracts/src/manifest.ts
+ * and `maxItems` in the Manifest schema. The schema rejects an oversized array
+ * first; keeping the semantic check makes the Registry independent of that.
+ */
+const MAX_INTERACTIONS = 8
+
+/**
+ * Mirrors `feature_capabilities::valid_operation` and
+ * `isValidFeatureInteractionOperation` in the contracts package: one ASCII
+ * alphanumeric leading byte, at least one `.`, and only alphanumerics, `.`, `_`
+ * or `-`, up to 128 bytes.
+ */
+const interactionOperationPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+/** Mirrors `canonicalOperationId` and `canonical_operation`: `.vN` is an alias. */
+const canonicalOperation = (operationId) =>
+  operationId.replace(/\.v[0-9]+$/, '')
+
 const finalUrl = (kind, featureId, path) => {
   const base = kind === 'pages' ? `/features/${featureId}` : `/settings/features/${featureId}`
   return path ? `${base}/${path}` : base
@@ -24,12 +43,56 @@ function validateContributionIds(feature) {
     ...feature.manifest.contributions.pages,
     ...feature.manifest.contributions.settings,
     ...feature.manifest.contributions.conversation,
+    ...(feature.manifest.contributions.interactions ?? []),
   ]) {
     const key = contributionKey(feature.manifest.id, contribution.id)
     if (seen.has(key)) {
       throw new Error(`duplicate contribution id in ${feature.manifest.id}: ${contribution.id}`)
     }
     seen.add(key)
+  }
+}
+
+/**
+ * Host interactions reuse the external-service gateway, so the Registry must
+ * agree with the contracts package and the native validator: an interaction
+ * needs `host:actions` and its own `service:<serviceId>` declared, and its list
+ * and respond operations must be valid and must not canonicalize to the same
+ * operation (`.vN` is only an alias).
+ */
+function validateInteractions(feature) {
+  const interactions = feature.manifest.contributions.interactions ?? []
+  if (interactions.length > MAX_INTERACTIONS) {
+    throw new Error(
+      `${feature.manifest.id} declares more than ${MAX_INTERACTIONS} interaction contributions`
+    )
+  }
+  const capabilities = new Set(feature.manifest.requiredHostCapabilities)
+  for (const interaction of interactions) {
+    const operations = [interaction.listOperationId, interaction.respondOperationId]
+    if (
+      operations.some(
+        (operation) =>
+          !interactionOperationPattern.test(operation) || !operation.includes('.')
+      )
+    ) {
+      throw new Error(
+        `${feature.manifest.id} interaction ${interaction.id} has an invalid operation`
+      )
+    }
+    if (canonicalOperation(operations[0]) === canonicalOperation(operations[1])) {
+      throw new Error(
+        `${feature.manifest.id} interaction ${interaction.id} reuses its list operation for respond`
+      )
+    }
+    if (
+      !capabilities.has('host:actions') ||
+      !capabilities.has(`service:${interaction.serviceId}`)
+    ) {
+      throw new Error(
+        `${feature.manifest.id} interaction ${interaction.id} requires host:actions and service:${interaction.serviceId}`
+      )
+    }
   }
 }
 
@@ -164,6 +227,7 @@ export function validateFeatures(features, schema, grants) {
       )
     }
     validateContributionIds(feature)
+    validateInteractions(feature)
   }
 
   const seenFeatureIds = new Set()

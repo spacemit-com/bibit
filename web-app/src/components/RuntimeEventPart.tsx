@@ -1,3 +1,5 @@
+import { parseFileResults } from '@/lib/file-results'
+import { FileResultsCard } from '@/components/FileResultsCard'
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import type { RuntimeCardIdentity } from '@/lib/messages'
 import { isCardExpanded, useConversationCardState, type ConversationCardScope } from '@/stores/conversation-card-state'
@@ -19,6 +21,7 @@ import {
 } from '@/components/ai-elements/tool'
 import { TraceStatusIcon } from '@/components/ai-elements/trace-status'
 import { describeToolRow, type TraceTranslate } from '@/lib/trace-presentation'
+import { isTextInUiLanguage } from '@/lib/text-language'
 import { useTranslation } from '@/i18n/react-i18next-compat'
 import { PermissionPresenterHost } from '@/features/conversation/PermissionPresenterHost'
 import { toRuntimePermissionRequest } from '@/features/conversation/adapters/runtimePermissionAdapter'
@@ -131,12 +134,17 @@ const translateCode = (value: string, t: TraceTranslate, keys: string): string =
 
 /** 诊断文案：有可翻译的错误代码就用它，否则用 Runtime 原文；命中代码时原文留作证据。 */
 const diagnosticText = (data: RuntimeDiagnosticData, t: TraceTranslate): { label: string; detail?: string } => {
+  const readable = isTextInUiLanguage(data.message)
   if (data.code && CODE_LIKE.test(data.code)) {
     const key = `trace:diagnostic.${data.code}`
     const translated = t(key)
     if (translated !== key) {
-      return { label: translated, ...(data.message && data.message !== data.code ? { detail: data.message } : {}) }
+      // 原文只在语言一致时留作证据：跨语言原文对用户只是噪声（见 isTextInUiLanguage）。
+      const detail = data.message && data.message !== data.code && readable ? data.message : undefined
+      return { label: translated, ...(detail ? { detail } : {}) }
     }
+    // 没有词条时跨语言原文不能当正文，退回错误码。
+    if (data.message && !readable) return { label: data.code }
   }
   return { label: translateCode(data.message, t, 'trace:diagnostic') }
 }
@@ -185,9 +193,10 @@ const diagnosticFieldValue = (value: unknown, t: TraceTranslate): string =>
 
 type Expansion = { sessionFeed?: boolean; open: boolean; onOpenChange: (open: boolean) => void }
 
-function RuntimeToolEvent({ part, expansion }: { part: RuntimeToolPart; expansion: Expansion }) {
+function RuntimeToolEvent({ part, expansion, scope, resultId }: { part: RuntimeToolPart; expansion: Expansion; scope?: ConversationCardScope; resultId: string }) {
   const { data } = part
   const { t } = useTranslation()
+  const files = useMemo(() => data.status === 'completed' ? parseFileResults(data.result) : undefined, [data.status, data.result])
   const state = toolState[data.status]
   const terminal = data.name === 'terminal' ? terminalOutput(data.result ?? data.update, t) : undefined
   const safeInput = useMemo(
@@ -207,6 +216,7 @@ function RuntimeToolEvent({ part, expansion }: { part: RuntimeToolPart; expansio
     ),
     [data.name, data.status, safeInput, safeError, t]
   )
+  if (files) return <FileResultsCard key={JSON.stringify([scope, resultId])} result={files} scope={scope} resultId={resultId} />
   return (
     <Tool
       state={state}
@@ -381,6 +391,7 @@ function RuntimePermissionEvent({
 
 export function RuntimeEventPart({
   part,
+  messageId,
   registry,
   sessionFeed,
   card,
@@ -399,7 +410,7 @@ export function RuntimeEventPart({
   const expansion = { sessionFeed, open: scope && card ? storedOpen : localOpen,
     onOpenChange: (open: boolean) => scope && card ? useConversationCardState.getState().setExpanded(scope, card, open) : setLocalOpen(open) }
   if (part.type === 'data-runtime-tool') {
-    return <RuntimeToolEvent part={part} expansion={expansion} />
+    return <RuntimeToolEvent part={part} expansion={expansion} scope={scope} resultId={JSON.stringify([messageId, part.data.toolCallId])} />
   }
   if (part.type === 'data-runtime-permission') {
     return <RuntimePermissionEvent part={part} registry={registry} expansion={expansion} />

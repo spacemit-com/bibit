@@ -46,6 +46,10 @@
     "generic": "{{name}}",
     "unknown": "a tool"
   },
+  "toolStatus": {
+    "runCancelled": "Run cancelled",
+    "runEndedBeforeCompletion": "Run ended before tool completion"
+  },
   "group": {
     "working": "Working · step {{index}} · {{action}}",
     "workingReasoning": "Thinking · step {{index}}",
@@ -77,6 +81,23 @@
     "follow": "Jump to latest"
   },
   "diagnostic": {
+    "hermes_not_found": "Hermes is not installed.",
+    "hermes_check_failed": "Could not check the Hermes installation.",
+    "hermes_start_failed": "Could not start Hermes.",
+    "acp_initialize_failed": "Could not initialize the agent connection.",
+    "acp_protocol_error": "The agent returned an unexpected response.",
+    "acp_capability_missing": "The agent does not support this operation.",
+    "session_create_failed": "Could not create a session. Try again.",
+    "session_conflict": "The session changed elsewhere. Refresh it and try again.",
+    "run_conflict": "Another task is already running in this session.",
+    "TOKEN_BUDGET_EXCEEDED": "This session has reached its token limit.",
+    "permission_expired": "This approval request has expired.",
+    "cancel_timeout": "The runtime did not confirm cancellation in time.",
+    "read_timeout": "The runtime took too long to respond. Try again.",
+    "controller_busy": "Another client is using this workspace. Try again when it finishes.",
+    "controller_required": "Connect a client to this workspace before trying again.",
+    "process_exited": "The runtime process exited unexpectedly.",
+    "internal_error": "The runtime could not complete the request. Try again.",
     "run_failed": "The run failed. Content received so far is kept.",
     "run_cancelled": "The run was stopped.",
     "worker_rpc_error": "The runtime worker failed, so this run did not finish.",
@@ -88,7 +109,9 @@
     "provider_connection_failed": "The model provider could not be reached.",
     "run_incomplete": "The previous run ended without a result. Content received so far is kept.",
     "run_interrupted": "The run was interrupted before it finished.",
-    "TOKEN_BUDGET_APPROVAL_TIMEOUT": "The quota approval timed out and the run was stopped."
+    "TOKEN_BUDGET_APPROVAL_TIMEOUT": "The quota approval timed out and the run was stopped.",
+    "model_recovery_exhausted": "Recovery could not finish this run. Finished steps and files are kept; you can continue in this session.",
+    "worker_oom_killed": "The runtime worker ran out of memory and was stopped, so this run did not finish."
   },
   "diagnosticDetails": "Details",
   "diagnosticField": {

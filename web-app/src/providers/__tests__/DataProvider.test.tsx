@@ -6,6 +6,8 @@ const h = vi.hoisted(() => {
   return {
     runtimeId: 'bianbu',
     runtimeEpoch: 'epoch',
+    runtimeStatus: 'ready' as string,
+    runtimeSubscribers: new Set<() => void>(),
     setProviders: vi.fn(),
     updateProvider: vi.fn(),
     getProviderByName: vi.fn(),
@@ -45,7 +47,19 @@ const h = vi.hoisted(() => {
   }
 })
 
-vi.mock('@/stores/runtime-store', () => ({ useRuntimeStore: (selector: (state: unknown) => unknown) => selector({ runtimeId: h.runtimeId, runtimeEpoch: h.runtimeEpoch }) }))
+vi.mock('@/stores/runtime-store', () => {
+  const useRuntimeStore = (selector: (state: unknown) => unknown) =>
+    selector({ runtimeId: h.runtimeId, runtimeEpoch: h.runtimeEpoch, status: h.runtimeStatus })
+  ;(useRuntimeStore as unknown as {
+    subscribe: (listener: (state: { status: string }, previous: { status: string }) => void) => () => void
+  }).subscribe = (listener) => {
+    h.runtimeSubscribers.add(listener as () => void)
+    return () => {
+      h.runtimeSubscribers.delete(listener as () => void)
+    }
+  }
+  return { useRuntimeStore }
+})
 
 // Zustand-style hook with getState support
 vi.mock('@/hooks/useModelProvider', () => {
@@ -199,6 +213,17 @@ const resetHubState = () => {
   hubState.startModel.mockResolvedValue(undefined)
 }
 
+const emitRuntimeStatus = (next: string) => {
+  const previous = h.runtimeStatus
+  h.runtimeStatus = next
+  h.runtimeSubscribers.forEach((listener) =>
+    (listener as unknown as (
+      state: { status: string },
+      previous: { status: string }
+    ) => void)({ status: next }, { status: previous })
+  )
+}
+
 describe('DataProvider', () => {
   const originalWindowCore = (window as unknown as { core?: unknown }).core
 
@@ -207,6 +232,8 @@ describe('DataProvider', () => {
     resetHubState()
     h.runtimeId = 'bianbu'
     h.runtimeEpoch = 'epoch'
+    h.runtimeStatus = 'ready'
+    h.runtimeSubscribers.clear()
     h.providers = []
     h.threadsInStore = {}
     h.registrationListeners.clear()
@@ -319,6 +346,41 @@ describe('DataProvider', () => {
 
       unmount()
       expect(h.registrationListeners.size).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refetches threads when the same runtime becomes ready after retries are exhausted', async () => {
+    vi.useFakeTimers()
+    try {
+      // A slow cold start keeps the same epoch non-ready past the retry budget.
+      h.runtimeStatus = 'starting'
+      hubState.fetchThreads.mockRejectedValue(new Error('Agent runtime is not ready'))
+
+      const { unmount } = render(<DataProvider />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30000)
+      })
+      expect(hubState.fetchThreads).toHaveBeenCalledTimes(21)
+      expect(h.setThreads).not.toHaveBeenCalled()
+
+      // Reaching ready on the same epoch re-arms the list fetch.
+      hubState.fetchThreads.mockResolvedValue([{ id: 'restored' }])
+      await act(async () => {
+        emitRuntimeStatus('ready')
+      })
+      expect(h.setThreads).toHaveBeenCalledWith([{ id: 'restored' }])
+
+      // Repeated ready snapshots on the same epoch must not refetch again.
+      const callsAfterReady = hubState.fetchThreads.mock.calls.length
+      await act(async () => {
+        emitRuntimeStatus('ready')
+      })
+      expect(hubState.fetchThreads).toHaveBeenCalledTimes(callsAfterReady)
+
+      unmount()
+      expect(h.runtimeSubscribers.size).toBe(0)
     } finally {
       vi.useRealTimers()
     }

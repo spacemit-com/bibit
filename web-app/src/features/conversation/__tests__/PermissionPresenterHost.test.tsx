@@ -30,6 +30,21 @@ const pendingDecide = () =>
   vi.fn(() => new Promise<PermissionDecisionReceiptV1>(() => {}))
 
 describe('PermissionPresenterHost', () => {
+  it('keeps system time confirmation on the explicit built-in buttons', () => {
+    const load = vi.fn()
+    render(<PermissionPresenterHost
+      request={{ ...request,
+        action: { kind: 'tool', name: 'disable_ntp_and_set_time', summary: '14:30' },
+        actions: [{ kind: 'system', name: 'disable_ntp_and_set_time', summary: '14:30' }],
+      }}
+      decide={pendingDecide()}
+      enableCustomPresenter
+      presenter={{ key: 'custom:permission', featureId: 'custom', contributionId: 'permission', load }}
+    />)
+    expect(screen.getByRole('button', { name: 'Disable automatic sync and continue' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeVisible()
+    expect(load).not.toHaveBeenCalled()
+  })
   it('does not treat StrictMode effect replay as a closed runtime', async () => {
     const decide = pendingDecide()
 

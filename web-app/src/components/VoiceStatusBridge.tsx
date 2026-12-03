@@ -38,7 +38,18 @@ export function VoiceStatusBridge() {
         })
     }
     const unlisten = listen<Record<string, unknown>>('voice-tool-event', (event) => {
-      if (event.payload) applyVoiceEvent(event.payload)
+      const payload = event.payload
+      // 带 request_id 的 audio_sources 是某个客户端的一次性回执；代理会把它广播给所有
+      // 连接，当前窗口只应消费主动刷新命令返回的匹配结果，避免别的客户端抢先改写全局清单。
+      if (
+        payload &&
+        payload.event === 'audio_sources' &&
+        typeof payload.request_id === 'string' &&
+        payload.request_id.length > 0
+      ) {
+        return
+      }
+      if (payload) applyVoiceEvent(payload)
     })
     // 浮窗常驻：每次被打开都要重新确认状态，不能只靠启动时那一次探测。
     const unlistenOpened = listen('voice-overlay-opened', probe)

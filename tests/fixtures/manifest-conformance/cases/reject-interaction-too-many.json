@@ -1,0 +1,88 @@
+{
+  "name": "reject-interaction-too-many",
+  "expect": "reject",
+  "note": "A Feature may declare at most eight interaction channels.",
+  "manifest": {
+    "manifestSchemaVersion": 1,
+    "sdkApiVersion": 1,
+    "id": "conformance",
+    "version": "0.1.0",
+    "owner": "platform-team",
+    "display": {
+      "titleKey": "conformance:title",
+      "fallbackTitle": "Conformance",
+      "iconKey": "feature"
+    },
+    "targets": [
+      "desktop"
+    ],
+    "requiredHostCapabilities": [
+      "host:actions",
+      "service:store"
+    ],
+    "contributions": {
+      "pages": [],
+      "settings": [],
+      "conversation": [],
+      "interactions": [
+        {
+          "id": "interaction-0",
+          "serviceId": "store",
+          "listOperationId": "interactions.list0",
+          "respondOperationId": "interactions.respond0"
+        },
+        {
+          "id": "interaction-1",
+          "serviceId": "store",
+          "listOperationId": "interactions.list1",
+          "respondOperationId": "interactions.respond1"
+        },
+        {
+          "id": "interaction-2",
+          "serviceId": "store",
+          "listOperationId": "interactions.list2",
+          "respondOperationId": "interactions.respond2"
+        },
+        {
+          "id": "interaction-3",
+          "serviceId": "store",
+          "listOperationId": "interactions.list3",
+          "respondOperationId": "interactions.respond3"
+        },
+        {
+          "id": "interaction-4",
+          "serviceId": "store",
+          "listOperationId": "interactions.list4",
+          "respondOperationId": "interactions.respond4"
+        },
+        {
+          "id": "interaction-5",
+          "serviceId": "store",
+          "listOperationId": "interactions.list5",
+          "respondOperationId": "interactions.respond5"
+        },
+        {
+          "id": "interaction-6",
+          "serviceId": "store",
+          "listOperationId": "interactions.list6",
+          "respondOperationId": "interactions.respond6"
+        },
+        {
+          "id": "interaction-7",
+          "serviceId": "store",
+          "listOperationId": "interactions.list7",
+          "respondOperationId": "interactions.respond7"
+        },
+        {
+          "id": "interaction-8",
+          "serviceId": "store",
+          "listOperationId": "interactions.list8",
+          "respondOperationId": "interactions.respond8"
+        }
+      ],
+      "locales": [
+        "en"
+      ]
+    }
+  }
+}

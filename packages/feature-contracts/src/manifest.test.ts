@@ -43,6 +43,20 @@ const schemaAccepts = (manifest: unknown) =>
   validateFeatureManifestSemantics(manifest as unknown as FeatureManifestV1)
     .length === 0
 
+const interactionManifest = (): FeatureManifestV1 => {
+  const manifest = validManifest()
+  manifest.requiredHostCapabilities = ['host:actions', 'service:store']
+  manifest.contributions.interactions = [
+    {
+      id: 'pending-approvals',
+      serviceId: 'store',
+      listOperationId: 'interactions.list',
+      respondOperationId: 'interactions.respond',
+    },
+  ]
+  return manifest
+}
+
 describe('Feature Manifest v1', () => {
   it('accepts the minimal valid manifest', () => {
     expect(schemaAccepts(validManifest())).toBe(true)
@@ -159,6 +173,97 @@ describe('Feature Manifest v1', () => {
     expect(validateSchema(unpairedDescription)).toBe(false)
   })
 
+  it('accepts a host interaction contribution on a declared service', () => {
+    expect(schemaAccepts(interactionManifest())).toBe(true)
+  })
+
+  it('keeps loading manifests that predate interactions', () => {
+    const manifest = validManifest()
+    expect(manifest.contributions.interactions).toBeUndefined()
+    expect(schemaAccepts(manifest)).toBe(true)
+  })
+
+  it('rejects malformed interaction entries in the schema', () => {
+    const missingField = interactionManifest() as unknown as {
+      contributions: {
+        interactions: Array<Partial<Record<string, unknown>>>
+      }
+    }
+    delete missingField.contributions.interactions[0].listOperationId
+    expect(validateSchema(missingField)).toBe(false)
+
+    const unknownField = interactionManifest()
+    Object.assign(unknownField.contributions.interactions![0], {
+      surfaces: ['main'],
+    })
+    expect(validateSchema(unknownField)).toBe(false)
+
+    const badOperation = interactionManifest()
+    badOperation.contributions.interactions![0].listOperationId =
+      'interactions/list'
+    expect(validateSchema(badOperation)).toBe(false)
+
+    const badService = interactionManifest()
+    badService.contributions.interactions![0].serviceId = 'Store'
+    expect(validateSchema(badService)).toBe(false)
+
+    const tooMany = interactionManifest()
+    tooMany.contributions.interactions = Array.from(
+      { length: 9 },
+      (_unused, index) => ({
+        id: `interaction-${index}`,
+        serviceId: 'store',
+        listOperationId: `interactions.list${index}`,
+        respondOperationId: `interactions.respond${index}`,
+      })
+    )
+    expect(validateSchema(tooMany)).toBe(false)
+  })
+
+  it('rejects interactions without both required capabilities', () => {
+    const missingService = interactionManifest()
+    missingService.requiredHostCapabilities = ['host:actions']
+    expect(
+      validateFeatureManifestSemantics(missingService).map(
+        (issue) => issue.code
+      )
+    ).toContain('missing-interaction-capability')
+
+    const missingActions = interactionManifest()
+    missingActions.requiredHostCapabilities = ['service:store']
+    expect(
+      validateFeatureManifestSemantics(missingActions).map(
+        (issue) => issue.code
+      )
+    ).toContain('missing-interaction-capability')
+  })
+
+  it('rejects interaction operations that are invalid or alias one another', () => {
+    const invalid = interactionManifest()
+    invalid.contributions.interactions![0].listOperationId = 'interactions/list'
+    expect(
+      validateFeatureManifestSemantics(invalid).map((issue) => issue.code)
+    ).toContain('invalid-interaction-operation')
+
+    const alias = interactionManifest()
+    alias.contributions.interactions![0].respondOperationId =
+      'interactions.list.v1'
+    expect(
+      validateFeatureManifestSemantics(alias).map((issue) => issue.code)
+    ).toContain('duplicate-interaction-operation')
+  })
+
+  it('shares the contribution id space with interaction ids', () => {
+    const manifest = interactionManifest()
+    manifest.contributions.pages = [
+      { id: 'pending-approvals', path: '', surfaces: ['main'] },
+    ]
+    expect(
+      validateFeatureManifestSemantics(manifest).map((issue) => issue.code)
+    ).toContain('duplicate-contribution-id')
+    expect(schemaAccepts(manifest)).toBe(false)
+  })
+
   it('keeps the declared-token rule and capability enum in step with the host', () => {
     const definitions = manifestSchema.$defs
     // Mirrors `valid_declared_token` in src-tauri/src/trusted_plugins.rs.
@@ -183,5 +288,17 @@ describe('Feature Manifest v1', () => {
         ...FEATURE_DECLARATION_ONLY_CAPABILITIES,
       ])
     )
+    expect(definitions.interactionOperation).toEqual({
+      type: 'string',
+      maxLength: 128,
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*\\.[A-Za-z0-9._-]*$',
+    })
+    expect(definitions.interactionContribution.required).toEqual([
+      'id',
+      'serviceId',
+      'listOperationId',
+      'respondOperationId',
+    ])
+    expect(definitions.contributions.properties.interactions.maxItems).toBe(8)
   })
 })

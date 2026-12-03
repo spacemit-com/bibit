@@ -83,8 +83,7 @@ export interface FeatureSettingsNavigationItem {
 const settingsGroupOrder = {
   core: 0,
   features: 1,
-  integrations: 2,
-  privacy: 3,
+  privacy: 2,
 } as const satisfies Record<FeatureSettingsNavigationGroup, number>
 
 export const mergeFeatureSettingsNavigation = (
@@ -104,7 +103,7 @@ export const mergeFeatureSettingsNavigation = (
     )
 
 /**
- * Settings entries used to be filtered into four exact buckets, so a group this
+ * Settings entries used to be filtered into exact buckets, so a group this
  * build did not know made the entry disappear from Settings entirely. Unknown
  * groups now land in `features`, which keeps the entry reachable until a host
  * build ships a bucket for it.
@@ -120,7 +119,7 @@ export const groupFeatureSettingsNavigation = (
   const buckets: Record<
     FeatureSettingsNavigationGroup,
     FeatureSettingsNavigationItem[]
-  > = { core: [], features: [], integrations: [], privacy: [] }
+  > = { core: [], features: [], privacy: [] }
   for (const item of items) {
     buckets[settingsBucket(item.group)].push(item)
   }

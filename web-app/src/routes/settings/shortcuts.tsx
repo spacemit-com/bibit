@@ -10,8 +10,10 @@ import { Kbd, KbdGroup } from '@/components/ui/kbd'
 import HeaderPage from '@/containers/HeaderPage'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
+import { nativeErrorDetail } from '@/lib/text-language'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const Route = createFileRoute(route.settings.shortcuts as any)({
@@ -27,6 +29,16 @@ type DesktopIntegrationStatus = {
   residentEnabled: boolean
   globalShortcut: string
   globalShortcutRegistered: boolean
+  screenshot: {
+    enabled: boolean
+    shortcut: string
+    prtscCompat: boolean
+    shortcutRegistered: boolean
+    prtscRegistered: boolean
+    noticeSeen: boolean
+    provider: string | null
+    providerReason?: string
+  }
 }
 
 /**
@@ -85,41 +97,46 @@ function Shortcuts() {
   const { t } = useTranslation()
   const [desktopIntegration, setDesktopIntegration] =
     useState<DesktopIntegrationStatus | null>(null)
-  const [globalShortcut, setGlobalShortcut] = useState('Super+B')
-  const [savingGlobalShortcut, setSavingGlobalShortcut] = useState(false)
+  const [screenshotShortcut, setScreenshotShortcut] = useState('Super+Shift+S')
+  const [savingScreenshot, setSavingScreenshot] = useState(false)
+  const [showScreenshotPrivacy, setShowScreenshotPrivacy] = useState(false)
 
   useEffect(() => {
     if (!IS_TAURI) return
     invoke<DesktopIntegrationStatus>('desktop_integration_status')
       .then((status) => {
         setDesktopIntegration(status)
-        setGlobalShortcut(status.globalShortcut)
+        setScreenshotShortcut(status.screenshot.shortcut)
       })
       .catch((error) =>
         toast.error(t('settings:shortcuts.globalShortcutError'), {
-          description: String(error),
+          description: nativeErrorDetail(error),
         })
       )
   }, [t])
 
-  const saveGlobalShortcut = async () => {
+  const saveScreenshot = async (next: {
+    enabled: boolean
+    shortcut: string
+    prtscCompat: boolean
+  }) => {
     if (!desktopIntegration) return
-    setSavingGlobalShortcut(true)
+    setSavingScreenshot(true)
     try {
       const status = await invoke<DesktopIntegrationStatus>(
-        'desktop_integration_set_global_shortcut',
-        { shortcut: globalShortcut }
+        'desktop_integration_set_screenshot',
+        next
       )
       setDesktopIntegration(status)
-      setGlobalShortcut(status.globalShortcut)
-      toast.success(t('settings:shortcuts.globalShortcutSaved'))
+      setScreenshotShortcut(status.screenshot.shortcut)
+      toast.success(t('settings:shortcuts.screenshotSaved'))
     } catch (error) {
-      setGlobalShortcut(desktopIntegration.globalShortcut)
-      toast.error(t('settings:shortcuts.globalShortcutError'), {
-        description: String(error),
+      setScreenshotShortcut(desktopIntegration.screenshot.shortcut)
+      toast.error(t('settings:shortcuts.screenshotError'), {
+        description: nativeErrorDetail(error),
       })
     } finally {
-      setSavingGlobalShortcut(false)
+      setSavingScreenshot(false)
     }
   }
 
@@ -135,43 +152,106 @@ function Shortcuts() {
         <div className="p-4 pt-0 w-full overflow-y-auto">
           <div className="flex flex-col justify-between gap-4 gap-y-3 w-full md:w-4/5 xl:w-4/6 mx-auto">
             {IS_TAURI && desktopIntegration && (
-              <Card title={t('settings:shortcuts.global')}>
+              <Card title={t('settings:shortcuts.screenshot')}>
                 <CardItem
-                  title={t('settings:shortcuts.globalShortcut')}
+                  title={t('settings:shortcuts.screenshotAsk')}
+                  description={
+                    desktopIntegration.screenshot.provider
+                      ? t('settings:shortcuts.screenshotDesc', {
+                          provider: desktopIntegration.screenshot.provider,
+                        })
+                      : desktopIntegration.screenshot.providerReason === 'no_session'
+                        ? t('settings:shortcuts.screenshotNoSession')
+                        : t('settings:shortcuts.screenshotProviderMissing')
+                  }
+                  className="items-center flex-row gap-y-2"
+                  actions={
+                    <Switch
+                      aria-label={t('settings:shortcuts.screenshotAsk')}
+                      checked={desktopIntegration.screenshot.enabled}
+                      disabled={savingScreenshot}
+                      onCheckedChange={(enabled) =>
+                        saveScreenshot({
+                          enabled,
+                          shortcut: screenshotShortcut,
+                          prtscCompat: desktopIntegration.screenshot.prtscCompat,
+                        })
+                      }
+                    />
+                  }
+                />
+                <CardItem
+                  title={t('settings:shortcuts.screenshotShortcut')}
                   description={t(
-                    desktopIntegration.residentEnabled
-                      ? desktopIntegration.globalShortcutRegistered
-                        ? 'settings:shortcuts.globalShortcutActiveDesc'
-                        : 'settings:shortcuts.globalShortcutInactiveDesc'
-                      : 'settings:shortcuts.globalShortcutResidentDisabledDesc'
+                    desktopIntegration.screenshot.shortcutRegistered
+                      ? 'settings:shortcuts.screenshotActiveDesc'
+                      : 'settings:shortcuts.globalShortcutInactiveDesc'
                   )}
                   actions={
                     <div className="flex items-center gap-2">
                       <Input
-                        aria-label={t('settings:shortcuts.globalShortcut')}
+                        aria-label={t('settings:shortcuts.screenshotShortcut')}
                         className="h-8 w-36"
-                        value={globalShortcut}
-                        disabled={savingGlobalShortcut}
+                        value={screenshotShortcut}
+                        disabled={savingScreenshot}
                         onChange={(event) =>
-                          setGlobalShortcut(event.target.value)
+                          setScreenshotShortcut(event.target.value)
                         }
                         onKeyDown={(event) => {
-                          if (event.key === 'Enter') saveGlobalShortcut()
+                          if (event.key === 'Enter') {
+                            saveScreenshot({
+                              enabled: desktopIntegration.screenshot.enabled,
+                              shortcut: screenshotShortcut,
+                              prtscCompat: desktopIntegration.screenshot.prtscCompat,
+                            })
+                          }
                         }}
                       />
                       <Button
                         variant="outline"
                         size="sm"
                         disabled={
-                          savingGlobalShortcut || globalShortcut.trim().length === 0
+                          savingScreenshot || screenshotShortcut.trim().length === 0
                         }
-                        onClick={saveGlobalShortcut}
+                        onClick={() =>
+                          saveScreenshot({
+                            enabled: desktopIntegration.screenshot.enabled,
+                            shortcut: screenshotShortcut,
+                            prtscCompat: desktopIntegration.screenshot.prtscCompat,
+                          })
+                        }
                       >
                         {t('common:save')}
                       </Button>
                     </div>
                   }
                 />
+                <CardItem
+                  title={t('settings:shortcuts.screenshotPrtsc')}
+                  description={t('settings:shortcuts.screenshotPrtscDesc')}
+                  className="items-center flex-row gap-y-2"
+                  actions={
+                    <Switch
+                      aria-label={t('settings:shortcuts.screenshotPrtsc')}
+                      checked={desktopIntegration.screenshot.prtscCompat}
+                      disabled={
+                        savingScreenshot || !desktopIntegration.screenshot.enabled
+                      }
+                      onCheckedChange={(enabled) =>
+                        saveScreenshot({
+                          enabled: desktopIntegration.screenshot.enabled,
+                          shortcut: screenshotShortcut,
+                          prtscCompat: enabled,
+                        })
+                      }
+                    />
+                  }
+                />
+                <CardItem title={t('settings:shortcuts.screenshotPrivacy')}
+                  description={showScreenshotPrivacy ? t('chat:screenshotNotice') : undefined}
+                  actions={<Button variant="outline" size="sm" onClick={() => setShowScreenshotPrivacy(current => !current)}>
+                    {t('settings:shortcuts.screenshotPrivacy')}
+                  </Button>} />
               </Card>
             )}
 

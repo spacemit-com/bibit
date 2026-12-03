@@ -4,6 +4,11 @@
     "preview": "Preview",
     "previewStreaming": "Available when generation finishes"
   },
+  "featureInteractionSource": "From {{feature}}",
+  "featureInteractionLater": "Not now",
+  "featureInteractionOpening": "Opening…",
+  "featureInteractionOpenFailed": "The page could not be opened. Check the plugin and service, then try again.",
+  "featureInteractionExpired": "This request has expired. The configuration may have changed.",
   "assistants": "Assistants",
   "hardware": "Hardware",
   "mcp-servers": "MCP Servers",
@@ -41,6 +46,7 @@
   "claude_code": "Claude Code",
   "https_proxy": "HTTPS Proxy",
   "web_search": "Web Search",
+  "webSearchActive": "{{label}} (Active)",
   "extensions": "Extensions",
   "attachments": "Attachments",
   "general": "General",
@@ -67,6 +73,9 @@
   "deleteAll": "Delete All",
   "star": "Star",
   "rename": "Rename",
+  "pin": "Pin to top",
+  "unpin": "Unpin",
+  "pinned": "Pinned",
   "delete": "Delete",
   "copied": "Copied!",
   "dataFolder": "Data Folder",
@@ -82,9 +91,9 @@
   "profile": "Profile",
   "reset": "Reset",
   "search": "Search",
-  "searchThreads": "Search threads...",
-  "searchGroupTitles": "Sessions",
-  "searchGroupMessages": "Message matches",
+  "searchThreads": "Search chats...",
+  "searchGroupTitles": "Chats",
+  "searchGroupMessages": "Messages",
   "searchingContent": "Searching message content…",
   "searchRoleUser": "You",
   "searchRoleAssistant": "Assistant",
@@ -180,7 +189,7 @@
   "apiKeyRequired": "API Key is required",
   "enterTrustedHosts": "Enter trusted hosts",
   "placeholder": {
-    "chatInput": "Ask me anything..."
+    "chatInput": "What can I help you with?"
   },
   "confirm": "Confirm",
   "continue": "Continue",
@@ -357,7 +366,16 @@
     "title": "Choose how to ingest attachments",
     "description": "Choose whether to include these files directly in the chat or index them as embeddings instead.",
     "inline": "Inject into chat",
-    "embeddings": "Use embeddings"
+    "embeddings": "Use embeddings",
+    "progress": "({{index}} of {{total}})"
+  },
+  "attachmentErrors": {
+    "readFailed": "Couldn't read the file. Check that it still exists and you can access it, then try again.",
+    "attachFailed": "Couldn't attach the selected file. Try again.",
+    "removeFailed": "Couldn't remove the attachment. Try again.",
+    "uploadFailed": "Couldn't upload the attachment. Try again.",
+    "ingestImageFailed": "Couldn't process the image. Try again.",
+    "ingestDocumentFailed": "Couldn't process the file. Try again."
   },
   "attachmentInjectedIndicator": "Injected into chat",
   "attachmentEmbeddedIndicator": "Embedded for RAG",
@@ -560,6 +578,10 @@
   "generation": "Generation",
   "reading": "Reading",
   "tokens": "Tokens",
+  "tokensPerSecond": "{{value}} tokens/sec",
+  "tokensInParens": "({{count}} tokens)",
+  "slots": "{{count}} slots",
+  "listSeparator": ", ",
   "importModel": {
     "multimodalSupport": "Multimodal Support",
     "draftModelSupport": "Draft Model Support",
@@ -649,6 +671,7 @@
   "unavailable": "Unavailable",
   "yes": "Yes",
   "no": "No",
+  "popupGeometrySaveFailed": "Couldn't save the quick chat size or position",
   "statusPopup": {
     "handoffInputBusy": "Handing off input, please try again shortly",
     "waitAttachments": "Wait for attachments to finish processing before opening the main window",
@@ -662,8 +685,6 @@
     "runtimeSwitched": "The Runtime has changed; cannot continue the previous conversation",
     "continueLast": "Continue last",
     "selectSession": "Select conversation",
-    "unpin": "Unpin",
-    "pinWindow": "Pin window",
     "openMainWindow": "Open main window",
     "minimizeQuickChat": "Minimize quick chat",
     "closeInputPopup": "Close input popup",
@@ -710,7 +731,10 @@
   "openSettings": "Open Settings",
   "fileCategory": {
     "documentsAndCode": "Documents & Code",
-    "allFiles": "All Files"
+    "allFiles": "All Files",
+    "audio": "Audio",
+    "video": "Video",
+    "images": "Images"
   },
   "tokenPrompt": "Prompt",
   "tokenCompletion": "Completion",

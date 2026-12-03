@@ -19,6 +19,176 @@ fn listener() -> (tempfile::TempDir, PathBuf, UnixListener) {
     (directory, path, listener)
 }
 
+#[tokio::test]
+async fn audio_sources_receipt_accepts_empty_list_after_status_and_parameters() {
+    let (_directory, path, listener) = listener();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_command(&mut stream).await,
+            json!({"cmd":"get_status","request_id":"refresh-1"})
+        );
+        stream.write_all(b"{\"event\":\"status\"}\n{\"event\":\"parameters\"}\n{\"event\":\"audio_sources\",\"sources\":[],\"request_id\":\"refresh-1\"}\n").await.unwrap();
+    });
+    let event = command_at(
+        &path,
+        b"{\"cmd\":\"get_status\",\"request_id\":\"refresh-1\"}\n",
+        Reply::AudioSources("refresh-1"),
+        Instant::now() + Duration::from_secs(1),
+        || true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(event["sources"], json!([]));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn audio_sources_timeout_is_not_an_empty_list() {
+    let (_directory, path, listener) = listener();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_command(&mut stream).await;
+        stream.write_all(b"{\"event\":\"status\"}\n{\"event\":\"audio_sources\",\"sources\":[]}\n{\"event\":\"audio_sources\",\"sources\":[],\"request_id\":\"other-client\"}\n").await.unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+    });
+    let result = command_at(
+        &path,
+        b"{\"cmd\":\"get_status\",\"request_id\":\"refresh-1\"}\n",
+        Reply::AudioSources("refresh-1"),
+        Instant::now() + Duration::from_millis(100),
+        || true,
+    )
+    .await;
+    assert!(result.unwrap_err().contains("超时"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn audio_sources_receipt_ignores_unattributed_and_other_clients_lists() {
+    let (_directory, path, listener) = listener();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_command(&mut stream).await;
+        stream.write_all(b"{\"event\":\"audio_sources\",\"sources\":[]}\n{\"event\":\"audio_sources\",\"sources\":[],\"request_id\":\"other-client\"}\n{\"event\":\"audio_sources\",\"sources\":[{\"name\":\"current\"}],\"request_id\":\"refresh-1\"}\n").await.unwrap();
+    });
+    let event = command_at(
+        &path,
+        b"{\"cmd\":\"get_status\",\"request_id\":\"refresh-1\"}\n",
+        Reply::AudioSources("refresh-1"),
+        Instant::now() + Duration::from_secs(1),
+        || true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(event["sources"], json!([{"name":"current"}]));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn language_receipt_rejects_service_errors() {
+    for code in ["BAD_LANGUAGE", "SERVICE_OFFLINE", "SERVICE_DISCONNECTED"] {
+        let (_directory, path, listener) = listener();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_command(&mut stream).await;
+            stream
+                .write_all(
+                    format!("{{\"event\":\"error\",\"code\":\"{code}\",\"to\":\"en\"}}\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let result = command_at(
+            &path,
+            b"{\"cmd\":\"set_language\",\"language\":\"en\"}\n",
+            Reply::Language("en"),
+            Instant::now() + Duration::from_secs(1),
+            || true,
+        )
+        .await;
+        assert!(result.unwrap_err().contains(code));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn language_receipt_ignores_other_clients_and_unattributed_errors() {
+    let (_directory, path, listener) = listener();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_command(&mut stream).await;
+        stream.write_all(b"{\"event\":\"error\",\"code\":\"BAD_LANGUAGE\",\"to\":\"de\"}\n{\"event\":\"error\",\"code\":\"LANGUAGE_PERSIST_FAILED\"}\n{\"event\":\"parameters\",\"qwen3_language\":\"en\"}\n").await.unwrap();
+    });
+    let event = bounded(command_at(
+        &path,
+        b"{\"cmd\":\"set_language\",\"language\":\"en\"}\n",
+        Reply::Language("en"),
+        Instant::now() + Duration::from_secs(1),
+        || true,
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(event["qwen3_language"], "en");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn language_receipt_ignores_old_parameters_until_target_arrives() {
+    let (_directory, path, listener) = listener();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_command(&mut stream).await;
+        stream.write_all(b"{\"event\":\"parameters\",\"qwen3_language\":\"zh,en\"}\n{\"event\":\"parameters\",\"qwen3_language\":\"en\"}\n").await.unwrap();
+    });
+    let event = command_at(
+        &path,
+        b"{\"cmd\":\"set_language\",\"language\":\"en\"}\n",
+        Reply::Language("en"),
+        Instant::now() + Duration::from_secs(1),
+        || true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(event["qwen3_language"], "en");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn language_receipt_does_not_extend_deadline_for_old_parameters() {
+    let (_directory, path, listener) = listener();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_command(&mut stream).await;
+        loop {
+            if stream
+                .write_all(b"{\"event\":\"parameters\",\"qwen3_language\":\"zh,en\"}\n")
+                .await
+                .is_err()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let result = bounded(command_at(
+        &path,
+        b"{\"cmd\":\"set_language\",\"language\":\"en\"}\n",
+        Reply::Language("en"),
+        Instant::now() + Duration::from_millis(100),
+        || true,
+    ))
+    .await;
+    assert!(result.unwrap_err().contains("超时"));
+    bounded(server).await.unwrap();
+}
+
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(5), future)
         .await
@@ -87,6 +257,24 @@ async fn delayed_cancel_cannot_clear_new_session_or_reused_id() {
 }
 
 #[tokio::test]
+async fn observed_listening_cancel_survives_the_same_manual_started_event() {
+    let (_directory, path, listener) = listener();
+    let sessions = VoiceSessionState::default();
+    sessions.observe(0, &json!({"event":"listening","session_id":7}));
+    let snapshot = sessions.snapshot().unwrap();
+    sessions.observe(0, &json!({"event":"asr_state","state":"started","reason":"manual","session_id":7}));
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_command(&mut stream).await, json!({"cmd":"cancel","session_id":7}));
+        stream.write_all(b"{\"event\":\"session_cancelled\",\"session_id\":7}\n").await.unwrap();
+    });
+    sessions.cancel_snapshot_at(snapshot, &path, Instant::now() + Duration::from_secs(1))
+        .await.unwrap();
+    bounded(server).await.unwrap();
+    assert!(sessions.snapshot().is_none());
+}
+
+#[tokio::test]
 async fn stale_cancel_is_rejected_before_writing() {
     let (_directory, path, listener) = listener();
     let sessions = VoiceSessionState::default();
@@ -104,6 +292,192 @@ async fn stale_cancel_is_rejected_before_writing() {
         .await
         .is_err());
     assert_eq!(sessions.snapshot().unwrap().session_id, 8);
+}
+
+#[tokio::test]
+async fn cancel_without_observed_session_is_idempotent_and_does_not_cancel_next_session() {
+    let (_directory, path, listener) = listener();
+    let sessions = VoiceSessionState::default();
+    assert!(sessions.snapshot().is_none());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_command(&mut stream).await["cmd"], "get_status");
+        stream
+            .write_all(b"{\"event\":\"status\",\"mode\":\"idle\",\"session_id\":0}\n")
+            .await
+            .unwrap();
+    });
+    sessions
+        .cancel_current_at(&path, Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    sessions.observe(0, &json!({"event":"wake_triggered","session_id":7}));
+    assert_eq!(sessions.snapshot().unwrap().session_id, 7);
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_cancel_is_idempotent_when_the_socket_is_missing() {
+    let sessions = VoiceSessionState::default();
+    sessions
+        .cancel_current_with_path(
+            || Err("socket missing".to_owned()),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert!(sessions.snapshot().is_none());
+}
+
+#[tokio::test]
+async fn idle_cancel_uses_guarded_zero_session_to_stop_pending_retry() {
+    let (_directory, path, listener) = listener();
+    let sessions = VoiceSessionState::default();
+    let server = tokio::spawn(async move {
+        let (mut status, _) = listener.accept().await.unwrap();
+        assert_eq!(read_command(&mut status).await["cmd"], "get_status");
+        status.write_all(b"{\"event\":\"status\",\"mode\":\"idle\",\"session_id\":0,\"session_cancel\":true}\n")
+            .await.unwrap();
+        assert_eq!(read_command(&mut status).await, json!({"cmd":"cancel","session_id":0}));
+        status.write_all(b"{\"event\":\"status\",\"mode\":\"idle\",\"session_id\":0}\n")
+            .await.unwrap();
+    });
+    sessions.cancel_current_at(&path, Instant::now() + Duration::from_secs(1))
+        .await.unwrap();
+    assert!(sessions.snapshot().is_none());
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_without_observed_session_uses_status_session_id() {
+    let (_directory, path, listener) = listener();
+    let sessions = VoiceSessionState::default();
+    let server = tokio::spawn(async move {
+        let (mut status, _) = listener.accept().await.unwrap();
+        assert_eq!(read_command(&mut status).await["cmd"], "get_status");
+        status
+            .write_all(b"{\"event\":\"status\",\"mode\":\"listening\",\"session_id\":7}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_command(&mut status).await,
+            json!({"cmd":"cancel","session_id":7})
+        );
+        status
+            .write_all(b"{\"event\":\"session_cancelled\",\"session_id\":7}\n")
+            .await
+            .unwrap();
+    });
+    sessions
+        .cancel_current_at(&path, Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(sessions.snapshot().is_none());
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn unobserved_cancel_does_not_reconnect_to_a_restarted_service() {
+    let (_directory, path, listener) = listener();
+    let sessions = VoiceSessionState::default();
+    let replacement_path = path.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let query = read_command(&mut stream).await;
+        assert_eq!(query["cmd"], "get_status");
+        drop(listener);
+        std::fs::remove_file(&replacement_path).unwrap();
+        let replacement = UnixListener::bind(&replacement_path).unwrap();
+        let status = json!({"event":"status", "mode":"idle", "session_id":1,
+            "session_cancel":true, "cancel_snapshot":true,
+            "cancel_request_id":query["cancel_request_id"]});
+        stream.write_all(format!("{status}\n").as_bytes()).await.unwrap();
+        drop(stream);
+        assert!(timeout(Duration::from_millis(100), replacement.accept()).await.is_err());
+    });
+    assert!(sessions.cancel_current_at(&path, Instant::now() + Duration::from_secs(1))
+        .await.is_err());
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_waits_for_the_correlated_snapshot_after_queued_manual() {
+    let (_directory, path, listener) = listener();
+    let sessions = VoiceSessionState::default();
+    let server = tokio::spawn(async move {
+        let (mut status, _) = listener.accept().await.unwrap();
+        let request = read_command(&mut status).await;
+        status.write_all(b"{\"event\":\"status\",\"mode\":\"idle\",\"session_id\":0,\"session_cancel\":true,\"cancel_snapshot\":true}\n")
+            .await.unwrap();
+        let reply = json!({"event":"status","mode":"idle","session_id":7,
+                           "session_cancel":true,"cancel_snapshot":true,
+                           "cancel_request_id":request["cancel_request_id"]});
+        status.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        assert_eq!(read_command(&mut status).await, json!({"cmd":"cancel","session_id":7}));
+        status.write_all(b"{\"event\":\"status\",\"mode\":\"idle\",\"session_id\":7}\n")
+            .await.unwrap();
+    });
+    sessions.cancel_current_at(&path, Instant::now() + Duration::from_secs(1))
+        .await.unwrap();
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_cancel_survives_observing_the_same_session_start() {
+    let (_directory, path, listener) = listener();
+    let sessions = VoiceSessionState::default();
+    let observing = sessions.clone();
+    let server = tokio::spawn(async move {
+        let (mut status, _) = listener.accept().await.unwrap();
+        assert_eq!(read_command(&mut status).await["cmd"], "get_status");
+        // 状态快照仍为 pending，但事件桥已先收到同一请求开始录音。
+        observing.observe(0, &json!({"event":"listening","session_id":7}));
+        observing.observe(0, &json!({"event":"asr_state","state":"started","reason":"manual","session_id":7}));
+        status.write_all(b"{\"event\":\"status\",\"mode\":\"idle\",\"session_id\":7,\"session_cancel\":true}\n")
+            .await.unwrap();
+        assert_eq!(read_command(&mut status).await, json!({"cmd":"cancel","session_id":7}));
+        status.write_all(b"{\"event\":\"session_cancelled\",\"session_id\":7}\n")
+            .await.unwrap();
+    });
+    sessions.cancel_current_at(&path, Instant::now() + Duration::from_secs(1))
+        .await.unwrap();
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_unobserved_cancel_does_not_target_a_new_session() {
+    let (_directory, path, listener) = listener();
+    let sessions = VoiceSessionState::default();
+    let (received, request) = oneshot::channel();
+    let (release, delayed_status) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_command(&mut stream).await["cmd"], "get_status");
+        received.send(()).unwrap();
+        delayed_status.await.unwrap();
+        stream
+            .write_all(b"{\"event\":\"status\",\"mode\":\"listening\",\"session_id\":7}\n")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    });
+    let cancelling = sessions.clone();
+    let cancel = tokio::spawn(async move {
+        cancelling
+            .cancel_current_at(&path, Instant::now() + Duration::from_secs(1))
+            .await
+    });
+    bounded(request).await.unwrap();
+    sessions.observe(0, &json!({"event":"wake_triggered","session_id":8}));
+    release.send(()).unwrap();
+    assert_eq!(
+        bounded(cancel).await.unwrap().unwrap_err(),
+        "语音会话已过期"
+    );
+    assert_eq!(sessions.snapshot().unwrap().session_id, 8);
+    bounded(server).await.unwrap();
 }
 
 #[tokio::test]
@@ -555,4 +929,67 @@ async fn expired_command_never_connects() {
     assert!(timeout(Duration::from_millis(20), listener.accept())
         .await
         .is_err());
+}
+
+/// 只读模型状态命令按事件名收执，不借用旧命令的字段语义。
+#[tokio::test]
+async fn event_reply_matches_by_event_name_for_read_only_queries() {
+    let (_directory, path, listener) = listener();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_command(&mut stream).await,
+            json!({"cmd":"get_model_status"})
+        );
+        stream
+            .write_all(
+                b"{\"event\":\"status\"}\n{\"event\":\"model_status\",\"ok\":true,\"models\":[]}\n",
+            )
+            .await
+            .unwrap();
+    });
+    let event = command_at(
+        &path,
+        b"{\"cmd\":\"get_model_status\"}\n",
+        Reply::Event("model_status"),
+        Instant::now() + Duration::from_secs(1),
+        || true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(event["ok"], json!(true));
+    server.await.unwrap();
+}
+
+/// 旧版服务只回 BAD_COMMAND（发给请求方），必须快速降级而不是等满命令超时。
+#[tokio::test]
+async fn unsupported_event_command_fails_fast_instead_of_waiting_for_timeout() {
+    let (_directory, path, listener) = listener();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_command(&mut stream).await;
+        stream
+            .write_all(b"{\"event\":\"error\",\"code\":\"BAD_COMMAND\"}\n")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+    });
+    let started = Instant::now();
+    let result = command_at(
+        &path,
+        b"{\"cmd\":\"get_model_status\"}\n",
+        Reply::Event("model_status"),
+        Instant::now() + Duration::from_secs(2),
+        || true,
+    )
+    .await;
+    assert!(result.unwrap_err().contains("BAD_COMMAND"));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "BAD_COMMAND 必须快速返回，实际 {:?}",
+        started.elapsed()
+    );
+    server.await.unwrap();
 }

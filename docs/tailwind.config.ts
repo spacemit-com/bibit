@@ -16,7 +16,7 @@ const config: Config = {
     },
     fontFamily: {
       sans: [
-        'StudioFeixenSans',
+        'Lato',
         '-apple-system',
         'BlinkMacSystemFont',
         'Segoe UI',
@@ -26,18 +26,7 @@ const config: Config = {
         'Helvetica',
         'sans-serif',
       ],
-      inter: [
-        'Inter',
-        '-apple-system',
-        'BlinkMacSystemFont',
-        'Segoe UI',
-        'Roboto',
-        'Oxygen-Sans',
-        'Ubuntu,Cantarell',
-        'Helvetica',
-        'sans-serif',
-      ],
-      serif: ['PPEditorialNew'],
+      serif: ['Noto Serif Display'],
     },
     extend: {},
   },

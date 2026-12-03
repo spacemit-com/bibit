@@ -226,6 +226,43 @@ it('真实折叠组件：组卡默认关闭，组内条目各自开合并跨增�
   for (const thought of screen.getAllByTestId('session-reasoning-card')) expect(thought).not.toContainElement(approval)
 })
 
+it('Session：文件搜索卡片属于工作段，默认折叠，展开组头后才显示', async () => {
+  realCards.enabled = true
+  useConversationCardState.setState({ opened: [] })
+  const { projectSessionEvents, sessionMessageToUIMessage } = await import('@/lib/runtime-session-projection')
+  const identity = { targetId: 'a', runtimeId: 'bianbu' as const, sessionId: 's', runtimeEpoch: 'e' }
+  const results = {
+    schema: 'bibit.file-results.v1',
+    ok: true,
+    read_only: true,
+    device_id: 'device-1',
+    count_scope: 'service_top_k',
+    total_count: 1,
+    truncated: false,
+    entries: [{
+      path: '/home/bianbu/Documents/报告.txt', name: '报告.txt', type: 'txt', size: 12,
+      modified_at: 1, version: 'version-1', snippet: '正文摘要', snippet_source: 'filesearch',
+      score: 0.5, score_source: 'filesearch',
+    }],
+  }
+  const events = [
+    { seq: 20, time: 20, run_id: 'r', type: 'assistant/reasoning.delta', data: { text: '准备搜索' } },
+    { seq: 21, time: 21, run_id: 'r', type: 'tool/call.started', data: {
+      call_id: 'fs', name: 'bianbu.bibit.intent/bibit-readonly/file_search', arguments: { query: '报告' },
+    } },
+    { seq: 22, time: 22, run_id: 'r', type: 'tool/call.completed', data: { call_id: 'fs', result: results } },
+  ] as any[]
+  const ui = sessionMessageToUIMessage(projectSessionEvents(events, [], identity).messages[0], undefined, identity)
+  render(<MessageItem message={{ ...ui, metadata: { ...ui.metadata as object, sessionFeed: true } }} isFirstMessage isLastMessage status="ready" hideActions />)
+
+  const header = screen.getByTestId('trace-group-header')
+  expect(header).toHaveAttribute('aria-expanded', 'false')
+  expect(screen.queryByTestId('file-results-card')).not.toBeInTheDocument()
+  fireEvent.click(header)
+  expect(screen.getByTestId('file-results-card')).toBeInTheDocument()
+  expect(screen.getByText('报告.txt')).toBeInTheDocument()
+})
+
 it('真实思考卡片增量更新不抢独立阅读位置，点击回到底部后继续跟随', async () => {
   realCards.enabled = true
   useConversationCardState.setState({ opened: [] })
@@ -298,11 +335,11 @@ describe('MessageItem', () => {
       status: 'succeeded',
       chunks: [{ id: 'c', documentName: 'K3.md', content: '实际参考片段：支持 USB', similarity: 0.9, url: 'javascript:alert(1)' }],
     } } }) as any} isFirstMessage isLastMessage status="ready" />)
-    expect(screen.getByText(/进迭社区知识库 · 1 references/)).toBeInTheDocument()
+    expect(screen.getByText(/SpacemiT Knowledge Base · 1 references/)).toBeInTheDocument()
     expect(screen.getByText('实际参考片段：支持 USB')).toBeInTheDocument()
     expect(screen.queryByRole('link')).not.toBeInTheDocument()
     expect(screen.queryByText(/internal-id|相似度/)).not.toBeInTheDocument()
-    const summary = screen.getByText(/进迭社区知识库 · 1 references/)
+    const summary = screen.getByText(/SpacemiT Knowledge Base · 1 references/)
     fireEvent.click(summary)
     expect(summary.closest('details')).toHaveAttribute('open')
   })
@@ -346,7 +383,32 @@ describe('MessageItem', () => {
     // 第五个起折叠，不直接把名字铺出来。
     expect(screen.queryByTestId('cited-skill-chip-c/d')).not.toBeInTheDocument()
     expect(screen.getByTestId('cited-skill-overflow')).toHaveTextContent('+2')
-    expect(screen.getByTestId('cited-skill-overflow')).toHaveAttribute('title', 'c:d、e:f')
+    // 分隔符跟随界面语言（英文界面用逗号），不再固定中文顿号。
+    expect(screen.getByTestId('cited-skill-overflow')).toHaveAttribute('title', 'c:d, e:f')
+  })
+
+  it('引用技能折叠分隔符跟随界面语言', () => {
+    const language = i18n.language
+    i18n.changeLanguage('zh-CN')
+    try {
+      render(
+        <MessageItem
+          message={makeMsg({
+            role: 'user',
+            parts: [{ type: 'text', text: '审查这段代码' }],
+            metadata: {
+              citedSkillIds: ['a/b', 'c/d', 'e/f', 'g/h', 'i/j', 'k/l'],
+            },
+          }) as any}
+          isFirstMessage
+          isLastMessage
+          status={'ready' as any}
+        />
+      )
+      expect(screen.getByTestId('cited-skill-overflow')).toHaveAttribute('title', 'i:j、k:l')
+    } finally {
+      i18n.changeLanguage(language)
+    }
   })
 
   it('引用技能按目录里的名字显示（跟随界面语言），目录不可用时退回 id 标签', async () => {
@@ -439,6 +501,31 @@ describe('MessageItem', () => {
     )
     expect(screen.getByText('Hi there')).toBeInTheDocument()
     expect(screen.queryByTestId('render-markdown')).not.toBeInTheDocument()
+  })
+
+  it.each(['sending', 'failed', 'history'] as const)('总结请求在 %s 用户气泡及复制中隐藏协议，原消息不变', state => {
+    const language = i18n.language
+    i18n.changeLanguage('zh-CN')
+    try {
+      const raw = 'BIBIT_FILE_SUMMARY_V1\n' + JSON.stringify({ device_id: 'private-device-sha', path: '/docs/report.txt', version: '101:202:303:404' })
+      const message = makeMsg({ role: 'user', parts: [{ type: 'text', text: raw }] })
+      const view = render(<MessageItem message={message} isFirstMessage isLastMessage status="ready" hideActions={state !== 'history'} />)
+      expect(screen.getByText('总结文件：/docs/report.txt')).toBeInTheDocument()
+      expect(view.container).not.toHaveTextContent(/BIBIT_FILE_SUMMARY_V1|private-device-sha|101:202:303:404/)
+      if (state === 'history') expect(screen.getByTestId('copy-btn')).toHaveAttribute('data-text', '总结文件：/docs/report.txt')
+      expect(message.parts[0].text).toBe(raw)
+    } finally { i18n.changeLanguage(language) }
+  })
+
+  it('非法总结协议仍按普通用户文本显示和复制，助手消息也不转换', () => {
+    const raw = 'BIBIT_FILE_SUMMARY_V1\n{"path":"/docs/a.txt"}'
+    const view = render(<MessageItem message={makeMsg({ role: 'user', parts: [{ type: 'text', text: raw }] })} isFirstMessage isLastMessage status="ready" />)
+    expect(view.container).toHaveTextContent('BIBIT_FILE_SUMMARY_V1')
+    expect(screen.getByTestId('copy-btn')).toHaveAttribute('data-text', raw)
+    const valid = 'BIBIT_FILE_SUMMARY_V1\n' + JSON.stringify({ device_id: 'd1', path: '/docs/a.txt', version: 'v1' })
+    view.rerender(<MessageItem message={makeMsg({ parts: [{ type: 'text', text: valid }] })} isFirstMessage isLastMessage status="ready" />)
+    expect(screen.getByTestId('render-markdown')).toHaveTextContent('BIBIT_FILE_SUMMARY_V1')
+    expect(screen.getByTestId('copy-btn')).toHaveAttribute('data-text', valid)
   })
 
   it('renders attached files from user text metadata', () => {
@@ -1290,8 +1377,8 @@ it('Session 文件事件经投影进入原消息组件，只为同源合法资�
   const message = sessionMessageToUIMessage(projection.messages[0], 'http://localhost:9100/api/v1/')
   render(<MessageItem message={{ ...message, metadata: { ...message.metadata as object, sessionFeed: true } }} isFirstMessage isLastMessage status="ready" hideActions />)
   expect(screen.getAllByRole('link')).toHaveLength(1)
-  expect(screen.getByRole('link', { name: 'Open file 文件-0.pdf' })).toHaveAttribute('href', 'http://localhost:9100/api/v1/files/report')
-  for (let index = 1; index < urls.length; index++) expect(screen.queryByRole('link', { name: `Open file 文件-${index}.pdf` })).not.toBeInTheDocument()
+  expect(screen.getByRole('link', { name: 'Open 文件-0.pdf' })).toHaveAttribute('href', 'http://localhost:9100/api/v1/files/report')
+  for (let index = 1; index < urls.length; index++) expect(screen.queryByRole('link', { name: `Open 文件-${index}.pdf` })).not.toBeInTheDocument()
 })
 
 
@@ -1320,10 +1407,49 @@ it.each(['user', 'assistant'] as const)('Runtime %s 使用真实编辑对话框�
     const trigger = view.container.querySelector('button:has(.tabler-icon-pencil)') as HTMLButtonElement
     expect(trigger).not.toBeDisabled()
     fireEvent.click(trigger)
-    fireEvent.change(await screen.findByRole('textbox'), { target: { value: '修订内容' } })
+    const textarea = await screen.findByRole('textbox') as HTMLTextAreaElement
+    expect(textarea.value).toBe('原内容')
+    fireEvent.change(textarea, { target: { value: '修订内容' } })
     fireEvent.click(screen.getByText('Save'))
     expect(onEdit).toHaveBeenCalledWith('runtime-edit', '修订内容')
   } finally { realEditDialog.enabled = false }
+})
+
+it('历史文件总结不暴露原始协议且普通编辑入口禁用', async () => {
+  selectedModelRef.current = { id: 'm1' }
+  realEditDialog.enabled = true
+  const raw = 'BIBIT_FILE_SUMMARY_V1\n' +
+    JSON.stringify({ device_id: 'private-device-sha', path: '/docs/private/report.txt', version: '101:202:303:404' })
+  const onEdit = vi.fn()
+  try {
+    const view = render(<MessageItem
+      message={{ id: 'summary-edit', role: 'user', metadata: { runtime: 'bianbu' }, parts: [{ type: 'text', text: raw }] }}
+      isFirstMessage isLastMessage status="ready" onEdit={onEdit}
+    />)
+    expect(view.container).not.toHaveTextContent(/BIBIT_FILE_SUMMARY_V1|private-device-sha|101:202:303:404/)
+    const trigger = view.container.querySelector('button:has(.tabler-icon-pencil)') as HTMLButtonElement
+    expect(trigger).toBeDisabled()
+    fireEvent.click(trigger)
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(onEdit).not.toHaveBeenCalled()
+  } finally { realEditDialog.enabled = false }
+})
+
+it('编辑对话框即使直接收到总结协议也只读展示通用标题且不能保存', async () => {
+  const { EditMessageDialog } = await vi.importActual<any>('@/containers/dialogs/EditMessageDialog')
+  const onSave = vi.fn()
+  const raw = 'BIBIT_FILE_SUMMARY_V1\n' +
+    JSON.stringify({ device_id: 'private-device-sha', path: '/docs/private/report.txt', version: '101:202:303:404' })
+  render(<EditMessageDialog message={raw} onSave={onSave} triggerElement={<button>open</button>} />)
+  fireEvent.click(screen.getByText('open'))
+  const textarea = await screen.findByRole('textbox') as HTMLTextAreaElement
+  expect(textarea.value).toBe(i18n.t('chat:fileResults.summaryTitle'))
+  expect(textarea).toHaveAttribute('readonly')
+  expect(textarea.value).not.toMatch(/BIBIT_FILE_SUMMARY_V1|private-device-sha|101:202:303:404/)
+  const save = screen.getByText('Save').closest('button') as HTMLButtonElement
+  expect(save).toBeDisabled()
+  fireEvent.click(save)
+  expect(onSave).not.toHaveBeenCalled()
 })
 
 it('shows Runtime compression details without token counters', () => {

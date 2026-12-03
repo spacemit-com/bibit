@@ -156,6 +156,36 @@ describe('RuntimeEventPart', () => {
     expect(document.body.textContent?.length).toBeLessThan(23_000)
   })
 
+  it.each([
+    ['succeeded', [{ documentName: 'Bianbu 安装指南', content: '使用镜像安装 Bianbu', url: 'https://docs.spacemit.com/bianbu/' }], undefined],
+    ['empty', [], undefined],
+    ['unavailable', [], 'service_unavailable'],
+    ['failed', [], 'invalid_response'],
+  ] as const)('知识 MCP 的 %s 回执在通用工具详情中保持可读', (status, chunks, error) => {
+    const result = {
+      type: 'knowledge_retrieval', status, question: 'Bianbu 安装',
+      total: chunks.length, chunks,
+      ...(status === 'empty' ? { forumUrl: 'https://forum.spacemit.com/' } : {}),
+      ...(error ? { error } : {}),
+    }
+    render(<RuntimeEventPart part={{ ...toolPart('completed'), data: {
+      ...toolPart('completed').data,
+      name: 'spacemit-knowledge/spacemit_knowledge_search',
+      result: JSON.stringify(result),
+    } }} messageId={`knowledge-${status}`} />)
+    const output = screen.getByTestId('runtime-tool-output')
+    expect(output).toHaveTextContent(status)
+    expect(output).toHaveTextContent('Bianbu 安装')
+    if (chunks.length) {
+      expect(output).toHaveTextContent(chunks[0].documentName)
+      expect(output).toHaveTextContent(chunks[0].content)
+      expect(output).toHaveTextContent(chunks[0].url)
+    }
+    if (status === 'empty') expect(output).toHaveTextContent('https://forum.spacemit.com/')
+    if (error) expect(output).toHaveTextContent(error)
+    expect(h.invoke).not.toHaveBeenCalled()
+  })
+
   it('Session 审批决策信息常驻，详情开关不提交，定位标题和失效原因可用', () => {
     const part = permissionPart({
       inputSummary: { path: '/tmp/必须直接可见的目录', token: 'hidden-secret' },
@@ -541,6 +571,7 @@ describe('RuntimeEventPart', () => {
   })
 
   it('shows an invoke error in the card and allows retry', async () => {
+    i18n.changeLanguage('en')
     h.invoke
       .mockRejectedValueOnce({
         code: 'process_exited',
@@ -552,9 +583,8 @@ describe('RuntimeEventPart', () => {
     const deny = screen.getByRole('button', { name: 'Deny' })
 
     fireEvent.click(deny)
-    expect(
-      await screen.findByText('process_exited: 连接已断开')
-    ).toBeInTheDocument()
+    // Keep the source text out of the summary without losing retry.
+    expect(await screen.findByText('The runtime process exited unexpectedly.')).toBeInTheDocument()
     expect(deny).not.toBeDisabled()
     fireEvent.click(deny)
 
@@ -562,13 +592,13 @@ describe('RuntimeEventPart', () => {
   })
 
   it('rejects an invalid permission command acknowledgement', async () => {
-    h.invoke.mockResolvedValue({ ...resolveReceipt('allow_once'), status: 'always' })
+    h.invoke.mockResolvedValue({ ...resolveReceipt('deny'), status: 'always' })
     render(<RuntimeEventPart part={permissionPart()} messageId="m1" />)
     const deny = screen.getByRole('button', { name: 'Deny' })
 
     fireEvent.click(deny)
 
-    expect(await screen.findByText(/permissionDecisionReceipt.status: expected one of/)).toBeInTheDocument()
+    expect(await screen.findByText('The agent returned an unexpected response.')).toBeInTheDocument()
     expect(deny).not.toBeDisabled()
   })
 

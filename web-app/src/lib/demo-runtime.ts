@@ -1,6 +1,8 @@
 import type { UIMessage } from 'ai'
 import type { KnowledgeContext } from './knowledge-retrieval'
 
+import i18n from '@/i18n/setup'
+
 export type DemoRuntimeMode = 'fixed' | 'streaming'
 
 export type DemoRuntimeRequest = {
@@ -80,7 +82,7 @@ export function extractLatestUserPrompt(messages: UIMessage[]): string {
     .join('')
     .trim()
 
-  if (!prompt) throw new Error('消息不能为空')
+  if (!prompt) throw new Error(i18n.t('chat:messageEmpty'))
   return prompt
 }
 
@@ -99,9 +101,8 @@ export function extractLatestUserMessage(messages: UIMessage[]): {
     )
     .map((part) => part.text)
     .join('')
-    .trim()
 
-  if (!prompt) throw new Error('消息不能为空')
-  if (!latestUserMessage?.id) throw new Error('用户消息缺少标识')
+  if (!prompt?.trim()) throw new Error(i18n.t('chat:messageEmpty'))
+  if (!latestUserMessage?.id) throw new Error(i18n.t('chat:userMessageMissingId'))
   return { id: latestUserMessage.id, prompt, knowledgeContext: (latestUserMessage.metadata as { knowledgeContext?: KnowledgeContext } | undefined)?.knowledgeContext }
 }

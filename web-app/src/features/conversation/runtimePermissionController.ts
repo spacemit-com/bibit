@@ -247,7 +247,7 @@ const assertReceiptMatchesRequest = (
     'decision',
   ] as const
   if (fields.some((field) => receipt[field] !== request[field])) {
-    throw new Error('Permission decision receipt identity mismatch')
+    throw new Error('acp_protocol_error: Permission decision receipt identity mismatch')
   }
 }
 
@@ -299,8 +299,7 @@ export const resolveRuntimePermission = (
           reason: 'presenter-failed',
         })
       }
-      const receipt = parsePermissionDecisionReceipt(
-        useRuntimeStore.getState().capabilities.sessionEvents
+      const rawReceipt = useRuntimeStore.getState().capabilities.sessionEvents
           ? await withRuntimeController(async () => {
               try {
                 const ack = await invoke<{ accepted: boolean }>('runtime_session_approval', { expectedTargetId: data.targetId, sessionId: data.sessionId, approvalId: data.requestId, decision: request.decision })
@@ -323,8 +322,13 @@ export const resolveRuntimePermission = (
               }
             })
           : await invoke('runtime_permission_resolve', { request })
-      )
-      assertReceiptMatchesRequest(receipt, request)
+      let receipt: PermissionDecisionReceiptV1
+      try {
+        receipt = parsePermissionDecisionReceipt(rawReceipt)
+        assertReceiptMatchesRequest(receipt, request)
+      } catch (cause) {
+        throw Object.assign(new Error('acp_protocol_error: Invalid permission decision receipt'), { cause })
+      }
       if (!isRuntimePermissionCurrent(data)) return receipt
       const resolved =
         receipt.status === 'accepted' ||

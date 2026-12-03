@@ -21,6 +21,7 @@ import GlobalError from '@/containers/GlobalError'
 import { GlobalEventHandler } from '@/providers/GlobalEventHandler'
 import { ServiceHubProvider } from '@/providers/ServiceHubProvider'
 import { ConversationSyncProvider } from '@/providers/ConversationSyncProvider'
+import { CliHandoffSyncProvider } from '@/providers/CliHandoffSyncProvider'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { LeftSidebar, NavigationDialogs } from '@/components/left-sidebar'
 import { WindowControls } from '@/components/WindowControls'
@@ -32,13 +33,11 @@ import MissingDependenciesDialog from '@/containers/dialogs/MissingDependenciesD
 import { StatusPopupHeader } from '@/components/StatusPopupHeader'
 import { currentWindowSurface } from '@/lib/window-surface'
 import { useSettingsNavigation } from '@/hooks/useSettingsNavigation'
-import { VoiceOverlayBridge } from '@/components/VoiceOverlayBridge'
-import { VoiceStatusBridge } from '@/components/VoiceStatusBridge'
 import { WindowDragRegion } from '@/components/WindowDragRegion'
 import { WindowSurfaceShell } from '@/components/WindowSurfaceShell'
-import { VoiceBallBusyBridge } from '@/components/VoiceBallBusyBridge'
 import { useTranslation } from '@/i18n'
 import { traceStartup } from '@/services/app/startup-trace'
+import { FeatureInteractionHost } from '@/features/host/FeatureInteractionHost'
 
 export const Route = createRootRoute({
   component: RootLayout,
@@ -146,9 +145,11 @@ const StatusPopupLayout = () => {
       testId="status-popup-layout"
     >
       <StatusPopupHeader />
-      {!isVoiceOverlay && <WindowResizeGrips />}
+      <WindowResizeGrips />
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {isVoiceOverlay && <><OverlayConversationLifecycle /><VoiceOverlayBridge /><VoiceBallBusyBridge /></>}
+        {/* 语音唤醒/转写事件桥（VoiceStatusBridge/VoiceOverlayBridge/VoiceBallBusyBridge）
+            已从真实挂载点断开；快捷对话浮窗只保留键盘输入与会话生命周期。 */}
+        {isVoiceOverlay && <OverlayConversationLifecycle />}
         <Outlet />
       </main>
     </WindowSurfaceShell>
@@ -187,7 +188,7 @@ function RootLayout() {
           <TranslationProvider>
             <ExtensionProvider>
               <DataProvider />
-              <VoiceStatusBridge />
+              <CliHandoffSyncProvider />
               <GlobalEventHandler />
               {isStatusPopup || isVoiceOverlay ? (
                 <StatusPopupLayout />
@@ -198,6 +199,7 @@ function RootLayout() {
               )}
             </ExtensionProvider>
             {/* <TanStackRouterDevtools position="bottom-right" /> */}
+            {!isStatusPopup && !isVoiceOverlay && !IS_LOGS_ROUTE && <FeatureInteractionHost />}
             {!isStatusPopup && !isVoiceOverlay && <AttachmentIngestionDialog />}
             {!isStatusPopup && !isVoiceOverlay && <ErrorDialog />}
             {!isStatusPopup && !isVoiceOverlay && <LlamacppBusyOnExitDialog />}

@@ -16,12 +16,26 @@ export type Attachment = {
   processing?: boolean
   processed?: boolean
   error?: string
-  resourceId?: string
-  resourceUrl?: string
+  /** Runtime 上传回执里的 workspace 相对路径，发送时作为附件引用。 */
+  filePath?: string
+  /** Runtime 派生的预览地址（目录上传没有）。 */
+  previewUrl?: string
+  /** Runtime 归类出的模型侧类型：image / video / file / directory。 */
+  runtimeFileType?: string
   runtimeFileGrantId?: string
   /** Marks an attachment bound to a runtime session, so removal paths can
    *  distinguish it from an injected vector-DB document (which shares `id`). */
   runtime?: boolean
+  /** 截图在发送前只保存本地路径，沿用按 target/session 分区的草稿。 */
+  screenshot?: boolean
+  /** 截图及普通附件在新会话上传失败后仍绑定原会话，不能随组件重建丢失。 */
+  screenshotSessionId?: string
+  /** Runtime 已接受消息；本地清理失败时继续展示，但不能再进入发送集合。 */
+  submitted?: boolean
+  /** 首发交接或在途输入尚未确认；禁止删除/替换原图。 */
+  screenshotPendingMessageId?: string
+  /** unknown 回执重试时整批附件复用原正文；标记存在表示该附件属于待重试批次。 */
+  unknownRetryContent?: string
 
   // For images (before upload)
   base64?: string
@@ -38,6 +52,16 @@ export type Attachment = {
   id?: string
   injectionMode?: 'inline' | 'embeddings'
   inlineContent?: string
+}
+
+export const MAX_SCREENSHOT_DRAFTS = 5
+export type ScreenshotCapture = { id: string; path: string; provider: string; sessionId?: string | null; targetId: string; voiceInputRevision?: string }
+
+export function createScreenshotAttachment(capture: ScreenshotCapture): Attachment {
+  return { id: capture.id, name: capture.path.split('/').pop() ?? 'screenshot.png',
+    type: 'image', mimeType: 'image/png', runtime: true, path: capture.path,
+    screenshot: true,
+    screenshotSessionId: capture.sessionId ?? undefined }
 }
 
 /**

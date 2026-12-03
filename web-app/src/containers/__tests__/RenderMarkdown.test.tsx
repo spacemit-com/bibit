@@ -1,9 +1,27 @@
-import { render, waitFor, act, cleanup, fireEvent } from '@testing-library/react'
+import { render, waitFor, act, cleanup, fireEvent, screen } from '@testing-library/react'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { RenderMarkdown } from '../RenderMarkdown'
+import markdownStyles from '../RenderMarkdown.css?inline'
 import { useInterfaceSettings } from '@/hooks/useInterfaceSettings'
 import { markProjectionDone, markStreamArrival, resetStreamTimings, setStreamTimingsEnabled, streamTimingReport } from '@/lib/stream-timings'
 import { projectSessionEvents, type SessionEvent } from '@/lib/runtime-session-projection'
+
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }))
+
+const setNativeBridge = (present: boolean) => {
+  const scope = window as unknown as Record<string, unknown>
+  if (present) scope.__TAURI_INTERNALS__ = {}
+  else {
+    delete scope.__TAURI_INTERNALS__
+    delete scope.__TAURI__
+  }
+}
+
+afterEach(() => {
+  invokeMock.mockReset()
+  setNativeBridge(false)
+})
 
 vi.mock('@i18n/react-i18next-compat', () => ({
   useTranslation: () => ({
@@ -19,6 +37,21 @@ Object.assign(navigator, {
 })
 
 describe('RenderMarkdown', () => {
+  it('hides code downloads and still copies completed code blocks', async () => {
+    const style = document.createElement('style')
+    style.textContent = markdownStyles
+    document.head.append(style)
+    try {
+      const code = 'const answer = 42'
+      const view = render(<RenderMarkdown content={'```js\n' + code + '\n```'} />)
+      const copy = await view.findByRole('button', { name: 'Copy Code' })
+      expect(view.queryByRole('button', { name: 'Download file' })).toBeNull()
+      fireEvent.click(copy)
+      await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(code + '\n'))
+    } finally {
+      style.remove()
+    }
+  })
   it('keeps a plain paragraph DOM when it closes and the stream ends', async () => {
     const view = render(<RenderMarkdown content="First paragraph." isStreaming />)
     const paragraph = view.container.querySelector('p')
@@ -116,6 +149,100 @@ describe('RenderMarkdown', () => {
     expect(view.container.querySelector('pre code')?.textContent?.replace(/\n/g, ''))
       .toContain(expected.replace(/\n/g, ''))
     expect(view.container.querySelector('.katex')).toBeNull()
+  })
+
+  it('routes local file links through the native directory-reveal action', async () => {
+    setNativeBridge(true)
+    const path = '/home/bianbu/Desktop/test script.sh'
+    const resourceBaseUrl = 'http://127.0.0.1:9899/api/v1/'
+    invokeMock.mockResolvedValue(undefined)
+    const view = render(
+      <RenderMarkdown
+        content={`[测试脚本](file://${encodeURI(path)})`}
+        resourceBaseUrl={resourceBaseUrl}
+      />
+    )
+
+    const link = await screen.findByRole('button')
+    expect(link).toHaveTextContent('测试脚本')
+    expect(view.container.textContent).not.toContain('[blocked]')
+    fireEvent.click(link)
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('generated_file_action', {
+      request: { path, resource_base_url: resourceBaseUrl, action: 'reveal' },
+    }))
+  })
+
+  it('turns a bare local file URI in a Markdown list into a directory-reveal action', async () => {
+    setNativeBridge(true)
+    const path = '/home/bianbu/.bianbu-agent/workspace/k3_gpu_bench.sh'
+    const resourceBaseUrl = 'http://localhost:9899/api/v1/'
+    invokeMock.mockResolvedValue(undefined)
+    const view = render(
+      <RenderMarkdown content={`- file://${path}`} resourceBaseUrl={resourceBaseUrl} />
+    )
+    const link = await screen.findByRole('button')
+    expect(view.container.textContent).not.toContain('[blocked]')
+    fireEvent.click(link)
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('generated_file_action', {
+      request: { path, resource_base_url: resourceBaseUrl, action: 'reveal' },
+    }))
+  })
+
+  it('reports current directory permission failures and retries only reveal', async () => {
+    setNativeBridge(true)
+    const path = '/home/bianbu/.private/Makefile'
+    const resourceBaseUrl = 'http://localhost:9899/api/v1/'
+    invokeMock.mockRejectedValue('permission_denied')
+    const view = render(
+      <RenderMarkdown content={`[Makefile](file://${path})`} resourceBaseUrl={resourceBaseUrl} />
+    )
+
+    fireEvent.click(await screen.findByRole('button'))
+    expect(await screen.findByRole('alert')).toHaveTextContent("You don't have permission to enter this folder")
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2))
+    expect(invokeMock).toHaveBeenLastCalledWith('generated_file_action', {
+      request: { path, resource_base_url: resourceBaseUrl, action: 'reveal' },
+    })
+    expect(view.container.textContent).not.toContain('[blocked]')
+  })
+
+  it('keeps file links from user messages non-actionable even in loopback Runtime sessions', async () => {
+    setNativeBridge(true)
+    const view = render(
+      <RenderMarkdown
+        isUser
+        content="[user file](file:///home/bianbu/Desktop/user.sh)"
+        resourceBaseUrl="http://127.0.0.1:9899/api/v1/"
+      />
+    )
+    expect(await screen.findByText('user file')).toBeInTheDocument()
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(view.container.textContent).not.toContain('[blocked]')
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps file links from remote Runtime feeds non-actionable', async () => {
+    setNativeBridge(true)
+    const view = render(
+      <RenderMarkdown
+        content="[remote file](file:///home/bianbu/Desktop/remote.sh)"
+        resourceBaseUrl="https://runtime.example/api/v1/"
+      />
+    )
+    expect(await screen.findByText('remote file')).toBeInTheDocument()
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(view.container.textContent).not.toContain('[blocked]')
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
+
+  it('does not promote links in quotes, code, or raw internal fragments', () => {
+    setNativeBridge(true)
+    const path = '/home/bianbu/Desktop/test.sh'
+    const content = `> [quoted](file://${path})\n\n\`file://${path}\`\n\n> [fragment](#bibit-local-file:${encodeURIComponent(path)})`
+    render(<RenderMarkdown content={content} resourceBaseUrl="http://localhost:9899" />)
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(invokeMock).not.toHaveBeenCalled()
   })
 
   it('resolves late reference definitions without losing previously rendered text', async () => {

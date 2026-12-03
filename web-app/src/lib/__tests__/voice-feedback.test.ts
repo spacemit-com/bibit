@@ -22,6 +22,32 @@ describe('describeVoiceFeedback', () => {
       tone: 'error',
       messageKey: 'settings:general.voiceMicUnavailable',
     })
+    expect(describe_('ASR_RESOURCE_BUSY')).toMatchObject({
+      tone: 'error',
+      messageKey: 'settings:general.voiceResourceBusy',
+      retryable: true,
+    })
+  })
+
+  it.each(['GATEWAY_ASR_UNAVAILABLE', 'GATEWAY_ASR_FAILED'])(
+    'Gateway 错误 %s 显示专属提示并允许服务在线时重试',
+    (code) => {
+      for (const state of ['ready', 'gateway-unavailable'] as const) {
+        expect(describeVoiceFeedback(null, `语音命令失败: ${code}`, state)).toEqual({
+          tone: 'error',
+          messageKey: 'settings:general.voiceGatewayUnavailable',
+          retryable: true,
+        })
+      }
+    }
+  )
+
+  it('旧模型设置拒绝解释 Gateway 管理来源', () => {
+    expect(describe_('语音命令失败: ASR_MANAGED_BY_GATEWAY')).toEqual({
+      tone: 'error',
+      messageKey: 'settings:general.asrModelDesc',
+      retryable: false,
+    })
   })
 
   it('码夹在中文前缀里也能认出来，且不把原始文本带进界面', () => {

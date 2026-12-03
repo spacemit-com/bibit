@@ -1,5 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { route } from '@/constants/routes'
+import { localStorageKey } from '@/constants/localStorage'
 import { Card, CardItem } from '@/containers/Card'
 
 import SettingsMenu from '@/containers/SettingsMenu'
@@ -16,6 +17,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useServiceHub } from '@/hooks/useServiceHub'
+import { useDialogContent } from '@/hooks/useDialogContent'
 import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
@@ -37,7 +39,50 @@ const PLUGIN_STATUS_KEYS: Record<string, string> = {
 }
 
 const restartAfterLifecycleChange = async () => {
-  await invoke('relaunch')
+  localStorage.setItem(localStorageKey.pluginRestartRoute, route.settings.extensions)
+  try {
+    await invoke('relaunch')
+  } catch (error) {
+    localStorage.removeItem(localStorageKey.pluginRestartRoute)
+    throw error
+  }
+}
+
+type PluginBundleDirectory = {
+  systemDir?: string | null
+  rememberedDir?: string | null
+  homeDir?: string | null
+}
+
+/** 取文件所在目录；路径没有父目录时返回 undefined。 */
+const parentDirectory = (path: string): string | undefined => {
+  const separator = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  if (separator === 0) return path.slice(0, 1)
+  if (separator === 2 && path[1] === ':') return path.slice(0, 3)
+  return separator > 0 ? path.slice(0, separator) : undefined
+}
+
+/**
+ * 安装插件时选择器默认打开的目录：系统插件目录 → 上次选择的目录 → 用户主目录。
+ * 读取失败时退回上次选择的目录（或交给系统决定），不阻断安装。
+ */
+const resolveBundleDirectory = async (): Promise<string | undefined> => {
+  let remembered: string | undefined
+  try {
+    remembered =
+      localStorage.getItem(localStorageKey.pluginBundleDirectory) || undefined
+  } catch {
+    // 目录记忆不可用时仍可打开选择器。
+  }
+  try {
+    const location = await invoke<PluginBundleDirectory | null>(
+      'trusted_plugin_bundle_directory',
+      { rememberedDir: remembered ?? null }
+    )
+    return location?.systemDir ?? location?.rememberedDir ?? location?.homeDir ?? undefined
+  } catch {
+    return remembered
+  }
 }
 
 type PendingPluginAction = {
@@ -74,6 +119,7 @@ function ExtensionsContent() {
   const [pendingAction, setPendingAction] = useState<PendingPluginAction | null>(
     null
   )
+  const actionContent = useDialogContent(pendingAction)
   useEffect(() => {
     void invoke<ActiveTrustedPluginListV1>('trusted_plugin_list_active')
       .then(({ plugins: active, rejected, lifecycle: states }) => {
@@ -89,13 +135,26 @@ function ExtensionsContent() {
   }, [])
 
   const installPlugin = async () => {
-    const bundlePath = await serviceHub.dialog().open({
-      multiple: false,
-      filters: [{ name: t('settings:pluginBundleFilter'), extensions: ['tgz'] }],
-    })
-    if (typeof bundlePath !== 'string') return
     setBusy(true)
     try {
+      const defaultPath = await resolveBundleDirectory()
+      const bundlePath = await serviceHub.dialog().open({
+        multiple: false,
+        defaultPath,
+        filters: [{ name: t('settings:pluginBundleFilter'), extensions: ['tgz'] }],
+      })
+      if (typeof bundlePath !== 'string') {
+        setBusy(false)
+        return
+      }
+      const bundleDirectory = parentDirectory(bundlePath)
+      if (bundleDirectory) {
+        try {
+          localStorage.setItem(localStorageKey.pluginBundleDirectory, bundleDirectory)
+        } catch {
+          // 记住目录失败不影响安装所选插件。
+        }
+      }
       await invoke<ActiveTrustedPluginV1>('trusted_plugin_install', {
         bundlePath,
         activate: true,
@@ -162,7 +221,7 @@ function ExtensionsContent() {
     }
   }
 
-  const pendingKind = pendingAction?.kind ?? 'deactivate'
+  const pendingKind = actionContent?.kind ?? 'deactivate'
   return (
     <div className="flex flex-col h-svh w-full">
       <HeaderPage>
@@ -334,7 +393,7 @@ function ExtensionsContent() {
                 pendingKind === 'uninstall'
                   ? 'settings:pluginAction.uninstallDescription'
                   : 'settings:pluginAction.deactivateDescription',
-                { plugin: pendingAction?.title ?? '' }
+                { plugin: actionContent?.title ?? '' }
               )}
             </DialogDescription>
           </DialogHeader>

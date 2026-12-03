@@ -525,6 +525,14 @@ export function uiMessageHasMeaningfulContent(message: {
       typeof part.data.name === 'string'
     )
       return true
+    if (
+      part.type === 'data-runtime-diagnostic' &&
+      isRecord(part.data) &&
+      (part.data.level === 'info' || part.data.level === 'warning') &&
+      typeof part.data.message === 'string' &&
+      part.data.message.trim()
+    )
+      return true
   }
   return false
 }

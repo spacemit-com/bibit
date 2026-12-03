@@ -1,6 +1,6 @@
 import React, { ReactNode, useEffect, useCallback, useState } from "react"
 import { emit, listen } from "@tauri-apps/api/event"
-import i18next, { loadTranslations } from "./setup"
+import i18next, { loadTranslations, subscribeFeatureLocales } from "./setup"
 import { useGeneralSetting } from "@/hooks/useGeneralSetting"
 import { TranslationContext } from "./context"
 import { normalizeLanguage } from './supportedLanguages'
@@ -9,7 +9,7 @@ import { isPlatformTauri } from '@/lib/platform/utils'
 /**
  * 每个窗口（主窗口 / 状态浮窗 / 语音浮窗）是独立 webview，各自持有一份 i18next 与
  * zustand store，`currentLanguage` 不跨窗口同步。主窗口切换语言后必须广播，否则
- * 别的窗口会停在启动时解析出的语言（SpacemiT K3 实测：界面已切中文，语音浮窗仍全英文）。
+ * 别的窗口会停在启动时解析出的语言（K3DEB1 实测：界面已切中文，语音浮窗仍全英文）。
  */
 export const APP_LANGUAGE_CHANGED_EVENT = 'app-language-changed'
 
@@ -18,6 +18,8 @@ export const TranslationProvider: React.FC<{ children: ReactNode }> = ({ childre
 	// Get the current language from general settings
 	const { currentLanguage } = useGeneralSetting()
 	const [appliedLanguage, setAppliedLanguage] = useState(i18next.language)
+	// 插件词典注册晚于首帧；计数一变，context value 就是新对象，消费者随之重渲染。
+	const [, setLocaleRevision] = useState(0)
 
 	// Load translations once when the component mounts
 	useEffect(() => {
@@ -27,6 +29,8 @@ export const TranslationProvider: React.FC<{ children: ReactNode }> = ({ childre
 			console.error("Failed to load translations:", error)
 		}
 	}, [])
+
+	useEffect(() => subscribeFeatureLocales(() => setLocaleRevision((n) => n + 1)), [])
 
 	// Update language when currentLanguage changes
 	useEffect(() => {

@@ -37,6 +37,7 @@ import { EditMessageDialog } from '@/containers/dialogs/EditMessageDialog'
 import { DeleteMessageDialog } from '@/containers/dialogs/DeleteMessageDialog'
 import TokenSpeedIndicator from '@/containers/TokenSpeedIndicator'
 import { extractFilesFromPrompt, FileMetadata } from '@/lib/fileMetadata'
+import { fileSummaryDisplayText, isFileSummaryContent } from '@/lib/file-summary'
 import { useMemo } from 'react'
 import { Button } from '@/components/ui/button'
 import { PromptProgress } from '@/components/PromptProgress'
@@ -47,7 +48,7 @@ import type { RagCitation, WebCitation } from '@/components/Citations'
 import { useGroundingStore } from '@/stores/grounding-store'
 import { useWebCitationStore } from '@/stores/web-citation-store'
 import { WebSourcesRow } from '@/components/WebSourcesRow'
-import { KNOWLEDGE_BASE_NAME, type KnowledgeContext } from '@/lib/knowledge-retrieval'
+import type { KnowledgeContext } from '@/lib/knowledge-retrieval'
 import { BookOpen, Sparkles } from 'lucide-react'
 import {
   skillDisplayName,
@@ -61,6 +62,8 @@ import {
 } from '@/components/RuntimeEventPart'
 import type { RuntimeCardIdentity } from '@/lib/messages'
 import { TraceGroup } from '@/components/ai-elements/trace-group'
+import { GeneratedFilesCard } from '@/components/GeneratedFilesCard'
+import type { GeneratedFile } from '@/lib/generated-files'
 import type { TraceGroupItem } from '@/lib/trace-presentation'
 import { isCardExpanded, useConversationCardState, type ConversationCardScope } from '@/stores/conversation-card-state'
 
@@ -80,11 +83,12 @@ const localToolStatus = (state: string): 'pending' | 'running' | 'completed' | '
   return 'running'
 }
 
-function SessionTraceGroup({ items, card, scope, isStreaming, children }: {
+function SessionTraceGroup({ items, card, scope, isStreaming, durationMs, children }: {
   items: readonly TraceGroupItem[]
   card: RuntimeCardIdentity
   scope?: ConversationCardScope
   isStreaming: boolean
+  durationMs?: number
   children: React.ReactNode
 }) {
   const storedOpen = useConversationCardState(state => Boolean(scope && isCardExpanded(state.opened, scope, card)))
@@ -92,6 +96,7 @@ function SessionTraceGroup({ items, card, scope, isStreaming, children }: {
   return <TraceGroup
     items={items}
     isStreaming={isStreaming}
+    durationMs={durationMs}
     forceOpen={items.some(item => item.kind === 'permission' && item.pending)}
     open={scope ? storedOpen : localOpen}
     onOpenChange={value => scope ? useConversationCardState.getState().setExpanded(scope, card, value) : setLocalOpen(value)}
@@ -362,6 +367,23 @@ export const MessageItem = memo(
           status === CHAT_STATUS.SUBMITTED)) ||
       hasPendingToolCall)
 
+    // Wall-clock span of this turn, measured on the message rather than on the
+    // trace group. The cards that render the summary are aggregated only once
+    // the run settles, so they mount after `isStreaming` is already false and
+    // never start their own timer — the message is the one thing that exists
+    // for the whole turn, so its span is what the summary falls back to.
+    const streamStartedAt = useRef<number | null>(null)
+    const [streamDurationMs, setStreamDurationMs] = useState<number | undefined>(undefined)
+    useEffect(() => {
+      if (isStreaming) {
+        if (streamStartedAt.current === null) streamStartedAt.current = Date.now()
+        setStreamDurationMs(undefined)
+        return
+      }
+      if (streamStartedAt.current === null) return
+      setStreamDurationMs(Date.now() - streamStartedAt.current)
+    }, [isStreaming])
+
     // Aggregate RAG citations in part order and record each rag tool part's
     // base offset, so its card numbers/anchors continue the same global
     // sequence the inline superscript markers use.
@@ -451,6 +473,10 @@ export const MessageItem = memo(
         .join('\n')
     }, [message.parts])
 
+    const fullTextContent = getFullTextContent()
+    // 文件总结是结构化请求，不允许通过普通文本编辑框展示或改写原始协议。
+    const isFileSummaryMessage = message.role === 'user' && isFileSummaryContent(fullTextContent)
+
     const renderTextPart = (
       part: { type: 'text'; text: string },
       partIndex: number
@@ -464,7 +490,7 @@ export const MessageItem = memo(
       // For user messages, extract and clean the text from file metadata
       const displayText =
         message.role === 'user'
-          ? extractFilesFromPrompt(part.text).cleanPrompt
+          ? extractFilesFromPrompt(fileSummaryDisplayText(part.text)).cleanPrompt
           : part.text
 
       if (
@@ -543,6 +569,7 @@ export const MessageItem = memo(
                 }
                 isStreaming={isStreaming && isLastPart}
                 messageId={message.id}
+                resourceBaseUrl={metadata?.resourceBaseUrl as string | undefined}
                 isAnimating={isAnimating}
               />
             </>
@@ -637,6 +664,7 @@ export const MessageItem = memo(
       }
 
       if (metadata?.sessionFeed && part.url && /^https?:\/\//i.test(part.url)) {
+        if ((metadata.generatedFiles as GeneratedFile[] | undefined)?.some(file => file.url === part.url)) return null
         return <a key={`${message.id}-${partIndex}`} href={part.url} target="_blank" rel="noopener noreferrer" className="my-2 block underline" aria-label={t('chat:openFile', { name: part.filename || t('chat:downloadArtifact') })}>{part.filename || t('chat:downloadArtifact')}</a>
       }
       return null
@@ -926,6 +954,7 @@ export const MessageItem = memo(
                 card={groupCard}
                 scope={cardScope}
                 isStreaming={Boolean(isStreaming && active)}
+                durationMs={streamDurationMs}
               >
                 {rows}
               </SessionTraceGroup>
@@ -978,6 +1007,10 @@ export const MessageItem = memo(
       isStreaming,
       isReasoningAtBottom,
       grounding,
+      // The trace summary reads this; without it the memo keeps the span it saw
+      // on the render that ended the stream (undefined, since the effect that
+      // sets it runs after paint) and the duration never reaches the header.
+      streamDurationMs,
     ])
 
     const versionNav =
@@ -1009,8 +1042,7 @@ export const MessageItem = memo(
 
     return (
       <div
-        // 浮窗窗面靠这个属性给助手回答加实色气泡（见 index.css 的磨砂段落）：
-        // 磨砂只做卡片背景，气泡压在它上面，背后内容才透不进正文。
+        // 浮窗按角色为助手回答绘制实色气泡，语音和键盘模式保持一致。
         data-message-role={message.role}
         className={cn(
           'w-full mb-4 group/message',
@@ -1021,6 +1053,9 @@ export const MessageItem = memo(
 
         {/* Render message parts */}
         {renderedParts}
+        {message.role === 'assistant' && Array.isArray(metadata?.generatedFiles) && metadata.generatedFiles.length > 0 && (
+          <GeneratedFilesCard files={metadata.generatedFiles as GeneratedFile[]} resourceBaseUrl={metadata.resourceBaseUrl as string | undefined} />
+        )}
         <RuntimeConversationInfo metadata={metadata} />
 
         {/* Skills this message was sent with */}
@@ -1028,6 +1063,7 @@ export const MessageItem = memo(
           if (citedSkillIds.length === 0) return null
           const shown = citedSkillIds.slice(0, MAX_CITED_SKILL_CHIPS)
           const rest = citedSkillIds.slice(MAX_CITED_SKILL_CHIPS)
+          const separator = t('common:listSeparator')
           return (
             <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5" data-testid="cited-skill-chips">
               <span className="text-[11px] text-muted-foreground">{t('chat:citedSkillsLabel')}</span>
@@ -1045,11 +1081,11 @@ export const MessageItem = memo(
               {rest.length > 0 && (
                 <span
                   data-testid="cited-skill-overflow"
-                  title={rest.map(citedSkillLabel).join('、')}
+                  title={rest.map(citedSkillLabel).join(separator)}
                   className="rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground"
                 >
                   <span aria-hidden>+{rest.length}</span>
-                  <span className="sr-only">{t('chat:citedSkillsMore', { count: rest.length, names: rest.map(citedSkillLabel).join('、') })}</span>
+                  <span className="sr-only">{t('chat:citedSkillsMore', { count: rest.length, names: rest.map(citedSkillLabel).join(separator) })}</span>
                 </span>
               )}
             </div>
@@ -1067,7 +1103,7 @@ export const MessageItem = memo(
                 <div className="max-w-[80%] rounded-lg border border-border/50 bg-muted/30 px-3 py-2 text-xs">
                   <div className="flex items-center gap-2 text-muted-foreground">
                     <div className="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" />
-                    <span role="status">{t('chat:knowledgeRetrieving', { name: KNOWLEDGE_BASE_NAME })}</span>
+                    <span role="status">{t('chat:knowledgeRetrieving', { name: t('chat:knowledgeBaseName') })}</span>
                   </div>
                 </div>
               </div>
@@ -1083,7 +1119,7 @@ export const MessageItem = memo(
                   <details className="cursor-pointer">
                     <summary className="select-none font-medium text-foreground/80">
                       <BookOpen size={14} aria-hidden className="mr-1 inline align-[-2px]" />
-                      {t('chat:knowledgeReferenceCount', { count: knowledgeContext.chunks.length, name: KNOWLEDGE_BASE_NAME })}
+                      {t('chat:knowledgeReferenceCount', { count: knowledgeContext.chunks.length, name: t('chat:knowledgeBaseName') })}
                     </summary>
                     <div className="mt-2 space-y-2">
                       <p className="text-muted-foreground">{t('chat:knowledgeProvidedNotice')}</p>
@@ -1121,7 +1157,7 @@ export const MessageItem = memo(
             return (
               <div className={cn("mt-2 flex", message.role === 'user' ? 'justify-end' : 'justify-start')}>
                 <div className="max-w-[80%] rounded-lg border border-border/50 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-                  ℹ️ {t('chat:knowledgeEmpty', { name: KNOWLEDGE_BASE_NAME })}
+                  ℹ️ {t('chat:knowledgeEmpty', { name: t('chat:knowledgeBaseName') })}
                 </div>
               </div>
             )
@@ -1185,13 +1221,13 @@ export const MessageItem = memo(
               {formatDate(createdAt)}
             </span>
             {versionNav}
-            <CopyButton text={getFullTextContent()} />
+            <CopyButton text={fileSummaryDisplayText(fullTextContent)} />
 
             {onEdit && status !== CHAT_STATUS.STREAMING &&
               status !== CHAT_STATUS.SUBMITTED && (
               <EditMessageDialog
-                disabled={!selectedModel && !isRuntimeMessage}
-                message={getFullTextContent()}
+                disabled={isFileSummaryMessage || (!selectedModel && !isRuntimeMessage)}
+                message={isFileSummaryMessage ? t('chat:fileResults.summaryTitle') : fullTextContent}
                 imageUrls={imageUrls.length > 0 ? imageUrls : undefined}
                 onSave={handleEdit}
               />
@@ -1219,12 +1255,12 @@ export const MessageItem = memo(
                 )}
               >
                 {versionNav}
-                <CopyButton text={getFullTextContent()} />
+                <CopyButton text={fullTextContent} />
 
                 {onEdit && !isStreaming && (
                   <EditMessageDialog
                     disabled={!selectedModel && !isRuntimeMessage}
-                    message={getFullTextContent()}
+                    message={fullTextContent}
                     onSave={handleEdit}
                   />
                 )}

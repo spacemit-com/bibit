@@ -1,16 +1,55 @@
-use std::sync::{Mutex, OnceLock};
+use crate::overlay_lifecycle::{HideReason, OverlayLifecycle};
+#[cfg(target_os = "linux")]
+use crate::overlay_lifecycle::RenderRecovery;
+use crate::voice_ball_geometry::{BallLayoutState, CssBall, NativeBall};
+use std::{
+    sync::{Mutex, MutexGuard, OnceLock},
+    time::Instant,
+};
 use tauri::{
     AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
-
-static WINDOW_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 悬浮球窗口尺寸：全屏透明 overlay，球本身用 CSS transform 在窗口内定位。
 /// 窗口静止 → 前端 clientX 参考系稳定 → 无反馈回路。input region 限定圆形区域。
 
 #[tauri::command]
 pub fn voice_overlay_generation() -> u64 {
-    WINDOW_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+    lifecycle().generation()
+}
+
+static BALL_LAYOUT: OnceLock<Mutex<BallLayoutState>> = OnceLock::new();
+
+fn ball_layout() -> &'static Mutex<BallLayoutState> {
+    BALL_LAYOUT.get_or_init(|| Mutex::new(BallLayoutState::default()))
+}
+
+fn ball_position_payload(right: i32, bottom: i32) -> serde_json::Value {
+    let revision = ball_layout().lock().map(|s| s.revision).unwrap_or_default();
+    serde_json::json!({ "rightMargin": right, "bottomMargin": bottom, "revision": revision })
+}
+
+fn rendered_ball<R: Runtime>(_app: &AppHandle<R>) -> Option<NativeBall> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+        let window = _app.get_webview_window(VOICE_BALL_LABEL)?.gtk_window().ok()?;
+        if window.display().type_().name() != "GdkWaylandDisplay" {
+            return None;
+        }
+        ball_layout().lock().ok()?.rendered()
+    }
+    // 其他平台的球是独立小窗，窗内原点不能用作屏幕锚点。
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn current_ball_origin<R: Runtime>(app: &AppHandle<R>, usable: (i32, i32), right: i32, bottom: i32) -> (i32, i32) {
+    rendered_ball(app)
+        .map(NativeBall::origin)
+        .unwrap_or_else(|| ball_origin(usable, right, bottom))
 }
 
 const VOICE_BALL_LABEL: &str = "voice-ball";
@@ -18,7 +57,7 @@ const VOICE_OVERLAY_LABEL: &str = "voice-overlay";
 
 /// 悬浮球 / 浮窗的页面在 index.html 里画了主窗口的启动页。这两个窗口建好后
 /// 长时间不映射，webview 的首帧会被合成器留住，首次打开必然先亮出那张启动页
-/// （SpacemiT K3 实测约 0.43s 的整屏白 + logo）。启动页在 HTML 解析阶段就存在于
+/// （K3DEB1 实测约 0.43s 的整屏白 + logo）。启动页在 HTML 解析阶段就存在于
 /// DOM 里，靠页面内联脚本按 `__TAURI_INTERNALS__.metadata` 判断来不及——注入
 /// 时机由 webview 决定，早于页面脚本。这里用 document-start 初始化脚本把
 /// class 打在 <html> 上，启动页在第一次绘制前就是 display:none。
@@ -35,13 +74,13 @@ const VOICE_SURFACE_INIT_SCRIPT: &str = r#"
 })();
 "#;
 pub(crate) const VOICE_BALL_SIZE: i32 = 96;
-/// 浮窗可视尺寸：Linux 下浮窗窗口也是整屏透明 surface，位置交给内容框的 CSS 坐标。
-pub(crate) const VOICE_OVERLAY_WIDTH: i32 = 460;
-pub(crate) const VOICE_OVERLAY_HEIGHT: i32 = 620;
+/// 历史默认偏移兼容值，不再决定浮窗尺寸。
+pub(crate) const LEGACY_OVERLAY_WIDTH: i32 = 460;
+pub(crate) const LEGACY_OVERLAY_HEIGHT: i32 = 620;
 static WINDOW_CONTROL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// 输出几何（分辨率 / 显示器）变化后，已建好的悬浮球窗口不会再跟着新尺寸走：
-/// 球画在可视区外、input region 也停在旧位置，隐藏再显示都救不回来（SpacemiT K3 实测 1920x1080→1280x720）。
+/// 球画在可视区外、input region 也停在旧位置，隐藏再显示都救不回来（K3DEB1 实测 1920x1080→1280x720）。
 /// 因此几何一变就按新尺寸重建窗口——等价于重启一次，而那正是实测可用的路径。
 #[cfg(target_os = "linux")]
 static BALL_OUTPUT_WATCH_STARTED: std::sync::atomic::AtomicBool =
@@ -51,47 +90,51 @@ static BALL_OUTPUT_WATCH_STARTED: std::sync::atomic::AtomicBool =
 static BALL_OUTPUT_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-fn window_control_lock() -> &'static Mutex<()> {
+pub(crate) fn window_control_lock() -> &'static Mutex<()> {
     WINDOW_CONTROL_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// show 之后这段时间内的失焦一律忽略：Wayland 上 map/set_focus 期间
-/// 可能先来一次 Focused(false)，照它隐藏会让浮窗刚弹出就消失。
-const FOCUS_GRACE_MS: u64 = 400;
-/// 最近一次浮窗 show 的时刻（进程启动起算的毫秒；0 = 还没显示过）。
-static OVERLAY_SHOWN_AT_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-fn process_uptime_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-  START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+/// GTK show/hide are queued. Use intent for visibility, and never hold this state
+/// lock across GTK calls, events, or awaits.
+fn lifecycle() -> MutexGuard<'static, OverlayLifecycle> {
+    static STATE: OnceLock<Mutex<OverlayLifecycle>> = OnceLock::new();
+    STATE.get_or_init(Mutex::default).lock().unwrap()
 }
 
-/// 失焦是否落在 show 之后的宽限期内。
-fn within_focus_grace(now_ms: u64) -> bool {
-    let shown_at = OVERLAY_SHOWN_AT_MS.load(std::sync::atomic::Ordering::SeqCst);
-    shown_at != 0 && now_ms.saturating_sub(shown_at) <= FOCUS_GRACE_MS
+fn overlay_visible() -> bool {
+    lifecycle().visible()
 }
 
-/// 浮窗的「意图可见性」：本应用自己的真源。
-/// tao 在 Linux 上把 show/hide 投递进 GLib 队列，`is_visible()` 读到的还是上一轮的值，
-/// 所以「浮窗现在开着吗」只能读这里，不能读窗口。
-static OVERLAY_INTENT_VISIBLE: std::sync::atomic::AtomicBool =
+/// 用户取消和并发截图都不应写入错误或重新显示浮窗。
+fn is_silent_capture_error(kind: &str) -> bool {
+    matches!(kind, "cancelled" | "busy")
+}
+
+static OVERLAY_GEOMETRY_EDITABLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn resume_voice_mode() {
+    lifecycle().set_screenshot(false);
+}
+
 fn create_ball<R: Runtime>(app: &AppHandle<R>, visible: bool) -> Result<(), String> {
+    // 悬浮球是键盘快速对话的桌面入口，与语音开关独立。
     if app.get_webview_window(VOICE_BALL_LABEL).is_some() {
         return Ok(());
     }
 
+    ball_layout()
+        .lock()
+        .map_err(|_| "悬浮球布局状态不可用")?
+        .reset();
     // 全屏透明窗口：球用 CSS transform 在窗口内定位，窗口本身不移动。
-    // 优势：clientX 参考系稳定，无反馈回路；性能开销 <2%（实测 SpacemiT K3）。
+    // 优势：clientX 参考系稳定，无反馈回路；性能开销 <2%（实测 K3DEB1）。
     let builder = WebviewWindowBuilder::new(
         app,
         VOICE_BALL_LABEL,
         WebviewUrl::App("status-popup".into()),
     )
-    .title("BiBit Voice")
+    .title(crate::core::native_text::current().voice_ball_title)
     .theme(crate::core::setup::current_window_theme())
     .decorations(false)
     .transparent(true)
@@ -219,7 +262,7 @@ fn rebuild_ball<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         .state::<crate::desktop_integration::DesktopIntegrationState>()
         .voice_ball()
         .visible
-        && !OVERLAY_INTENT_VISIBLE.load(std::sync::atomic::Ordering::SeqCst);
+        && !overlay_visible();
     let Some(window) = app.get_webview_window(VOICE_BALL_LABEL) else {
         // 球本来就没建（用户隐藏了，或还没到创建时机）：没有旧窗口要换。
         return Ok(());
@@ -272,34 +315,45 @@ fn prepare_overlay_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     .devtools(false)
     .initialization_script(VOICE_SURFACE_INIT_SCRIPT);
 
-    // 只有非 Linux 还保留固定尺寸窗口（位置靠 set_position）；Linux 走整屏透明 surface。
     #[cfg(not(target_os = "linux"))]
-    let builder = builder
-        .inner_size(VOICE_OVERLAY_WIDTH as f64, VOICE_OVERLAY_HEIGHT as f64)
-        .min_inner_size(360.0, 480.0);
+    let builder = {
+        let size = app
+            .state::<crate::desktop_integration::DesktopIntegrationState>()
+            .popup_geometry();
+        builder.inner_size(size.width as f64, size.height as f64)
+    };
 
     let window = builder.build().map_err(|error| error.to_string())?;
 
-    // 点到浮窗外面就让位：只隐藏窗口，语音会话继续跑，状态由悬浮球表达。
     let event_app = app.clone();
-    window.on_window_event(move |event| {
-        if let tauri::WindowEvent::Focused(false) = event {
-            let now = process_uptime_ms();
-            if within_focus_grace(now) {
-                log::debug!("voice_overlay.focus_loss_suppressed reason=grace");
-                return;
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::Focused(false) => {
+            let recheck = lifecycle().focus_lost(Instant::now());
+            if let Some((token, after)) = recheck {
+                log::debug!("voice_overlay.focus_recheck token={token} delay_ms={}", after.as_millis());
+                let app = event_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if !after.is_zero() {
+                        tokio::time::sleep(after).await;
+                    }
+                    if let Err(error) = hide_overlay(app, HideReason::FocusLoss, Some(token)).await {
+                        log::warn!("voice_overlay.focus_loss_hide_failed error={error}");
+                    }
+                });
             }
-            let hide_app = event_app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = hide_overlay(hide_app, HideReason::FocusLoss).await {
-                    log::warn!("voice_overlay.focus_loss_hide_failed error={error}");
-                }
-            });
         }
+        tauri::WindowEvent::Focused(true) => {
+            let restored = lifecycle().focus_gained();
+            if restored {
+                restore_overlay_content(&event_app);
+            }
+        }
+        _ => {}
     });
 
     #[cfg(target_os = "linux")]
     {
+        watch_overlay_render_process(app, &window);
         if let Err(error) = position_overlay_surface(app, &window, true) {
             log::warn!("voice_overlay.position_failed error={error}");
         }
@@ -326,6 +380,73 @@ fn prepare_overlay_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn watch_overlay_render_process<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
+    use webkit2gtk::WebViewExt;
+
+    let handle = app.clone();
+    if let Err(error) = window.with_webview(move |webview| {
+        webview.inner().connect_web_process_terminated(move |_, reason| {
+            crate::window_health::record(
+                &handle,
+                &format!("event=web_process_terminated window=voice-overlay reason={reason:?}"),
+            );
+            let handle = handle.clone();
+            // Do not navigate or change the native surface from inside WebKit's signal.
+            gtk::glib::idle_add_local_once(move || recover_overlay_renderer(&handle));
+        });
+    }) {
+        crate::window_health::record(
+            app,
+            &format!("action=watch_setup_failed window=voice-overlay error={error}"),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn recover_overlay_renderer<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_webview_window(VOICE_OVERLAY_LABEL) else { return };
+    let (action, closing) = {
+        let mut state = lifecycle();
+        (state.renderer_exited(Instant::now()), state.closing_generation())
+    };
+    if let Some(id) = closing {
+        // The exited process cannot send the close acknowledgement.
+        resolve_blank_ack(VOICE_OVERLAY_LABEL, Some(id), false);
+    }
+    let fallback = match action {
+        RenderRecovery::Reload(attempt) => match window.reload() {
+            Ok(()) => {
+                crate::window_health::record(
+                    app,
+                    &format!("action=auto_reload window=voice-overlay attempt={attempt}"),
+                );
+                return;
+            }
+            Err(error) => {
+                crate::window_health::record(
+                    app,
+                    &format!("action=auto_reload_failed window=voice-overlay error={error}"),
+                );
+                lifecycle().renderer_reload_unavailable()
+            }
+        },
+        other => other,
+    };
+    crate::window_health::record(app, "action=wait_for_open window=voice-overlay");
+    if fallback == RenderRecovery::HideAndWaitForOpen {
+        OVERLAY_GEOMETRY_EDITABLE.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Err(error) = window.hide() {
+            log::warn!("voice_overlay.render_failure_hide_failed error={error}");
+        }
+        if app.state::<crate::desktop_integration::DesktopIntegrationState>().voice_ball().visible {
+            if let Err(error) = show_ball_inner(app) {
+                log::warn!("voice_ball.restore_after_render_failure_failed error={error}");
+            }
+        }
+    }
+}
+
 /// 可用区坐标下球左上角：球的边距是从可用区右下角量的。
 fn ball_origin(usable: (i32, i32), right_margin: i32, bottom_margin: i32) -> (i32, i32) {
     (
@@ -343,19 +464,90 @@ fn followed_ball_origin(usable: (i32, i32), ball: (i32, i32), moved: (i32, i32))
 }
 
 /// 浮窗内容框左上角 = 球左上角 + 落盘偏移，再夹进可用区。
-fn overlay_origin(usable: (i32, i32), ball: (i32, i32), offset: (i32, i32)) -> (i32, i32) {
-    let max_x = (usable.0 - VOICE_OVERLAY_WIDTH).max(0);
-    let max_y = (usable.1 - VOICE_OVERLAY_HEIGHT).max(0);
-    (
-        (ball.0 + offset.0).clamp(0, max_x),
-        (ball.1 + offset.1).clamp(0, max_y),
-    )
+fn overlay_origin(
+    usable: (i32, i32),
+    ball: (i32, i32),
+    offset: (i32, i32),
+    size: (i32, i32),
+) -> (i32, i32) {
+    let geometry = bounded_overlay_geometry(
+        usable,
+        ball.0.saturating_add(offset.0),
+        ball.1.saturating_add(offset.1),
+        size.0,
+        size.1,
+    );
+    (geometry.x, geometry.y)
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceOverlayGeometry {
+    pub revision: u64,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub usable_width: i32,
+    pub usable_height: i32,
+}
+
+fn bounded_overlay_geometry(
+    usable: (i32, i32),
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> VoiceOverlayGeometry {
+    use crate::desktop_integration::{
+        POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH,
+    };
+    let usable_width = usable.0.max(1);
+    let usable_height = usable.1.max(1);
+    let width = width
+        .clamp(POPUP_MIN_WIDTH, POPUP_MAX_WIDTH)
+        .min(usable_width);
+    let height = height
+        .clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
+        .min(usable_height);
+    VoiceOverlayGeometry {
+        revision: OVERLAY_GEOMETRY_REVISION.load(std::sync::atomic::Ordering::SeqCst),
+        x: x.clamp(0, usable_width - width),
+        y: y.clamp(0, usable_height - height),
+        width,
+        height,
+        usable_width,
+        usable_height,
+    }
+}
+
+fn validate_overlay_revision(expected: u64, current: u64) -> Result<(), String> {
+    if expected != current {
+        return Err("浮窗几何已更新，已取消过期调整".to_owned());
+    }
+    Ok(())
+}
+
+static OVERLAY_GEOMETRY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static OVERLAY_GEOMETRY_PREVIEW: OnceLock<Mutex<Option<VoiceOverlayGeometry>>> = OnceLock::new();
+
+fn overlay_preview() -> &'static Mutex<Option<VoiceOverlayGeometry>> {
+    OVERLAY_GEOMETRY_PREVIEW.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_overlay_preview() -> Result<(), String> {
+    *overlay_preview()
+        .lock()
+        .map_err(|_| "浮窗几何状态不可用".to_owned())? = None;
+    OVERLAY_GEOMETRY_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 /// 四边锚定 layer surface 的实际分配尺寸；没分配完之前拿不到。
 /// 四边锚定的 layer surface 一定铺满整屏（只让出面板那一条），够得着才认它排好版了。
 /// `window.size()` 在首次分配完成前给的是 GTK 的默认请求尺寸（Tauri 的 800×600），
-/// 拿它当可用区，球会被算到 (569,462)、浮窗被夹到屏幕左上角（SpacemiT K3 实测首开落在 (205,0)）。
+/// 拿它当可用区，球会被算到 (569,462)、浮窗被夹到屏幕左上角（K3DEB1 实测首开落在 (205,0)）。
 /// 门槛取半屏：拦得住默认值，拦不住真值——面板最多几十像素。
 #[cfg(target_os = "linux")]
 fn covers_screen(size: (i32, i32), screen: (i32, i32)) -> bool {
@@ -422,62 +614,90 @@ fn usable_area<R: Runtime>(
         .or_else(|| window.primary_monitor().ok().flatten())
         .ok_or("没有可用屏幕")?;
     let area = monitor.work_area();
+    let scale = monitor.scale_factor();
     Ok((
-        area.position.x,
-        area.position.y,
-        area.size.width as i32,
-        area.size.height as i32,
+        (area.position.x as f64 / scale).round() as i32,
+        (area.position.y as f64 / scale).round() as i32,
+        (area.size.width as f64 / scale).round() as i32,
+        (area.size.height as f64 / scale).round() as i32,
     ))
 }
 
-/// 浮窗内容框在 surface 里的落点：球位置 + 落盘偏移。
-fn overlay_box_origin<R: Runtime>(
+fn overlay_usable_size<R: Runtime>(
     app: &AppHandle<R>,
     window: &WebviewWindow<R>,
 ) -> Result<(i32, i32), String> {
     #[cfg(target_os = "linux")]
-    let usable = {
+    let (_, _, width, height) = {
         use gtk::prelude::*;
         let display = window
             .gtk_window()
             .map_err(|error| error.to_string())?
             .display();
-        let (_, _, width, height) = usable_area(app, &display)?;
-        (width, height)
+        usable_area(app, &display)?
     };
     #[cfg(not(target_os = "linux"))]
-    let usable = {
-        let (_, _, width, height) = usable_area(app, window)?;
-        (width, height)
-    };
+    let (_, _, width, height) = usable_area(app, window)?;
+    Ok((width, height))
+}
+
+fn saved_overlay_geometry<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+) -> Result<VoiceOverlayGeometry, String> {
+    let usable = overlay_usable_size(app, window)?;
     let state = app.state::<crate::desktop_integration::DesktopIntegrationState>();
-    let ball = state.voice_ball();
-    let offset = state.voice_overlay();
-    let ball_at = ball_origin(usable, ball.right_margin, ball.bottom_margin);
-    let origin = overlay_origin(usable, ball_at, (offset.offset_x, offset.offset_y));
-    Ok(origin)
+    let (size, ball, offset) = state.overlay_preferences()?;
+    let ball_at = current_ball_origin(app, usable, ball.right_margin, ball.bottom_margin);
+    let (x, y) = overlay_origin(
+        usable,
+        ball_at,
+        (offset.offset_x, offset.offset_y),
+        (size.width, size.height),
+    );
+    Ok(bounded_overlay_geometry(
+        usable,
+        x,
+        y,
+        size.width,
+        size.height,
+    ))
+}
+
+fn current_overlay_geometry<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+) -> Result<VoiceOverlayGeometry, String> {
+    let preview = *overlay_preview()
+        .lock()
+        .map_err(|_| "浮窗几何状态不可用".to_owned())?;
+    match preview {
+        Some(geometry) => Ok(bounded_overlay_geometry(
+            overlay_usable_size(app, window)?,
+            geometry.x,
+            geometry.y,
+            geometry.width,
+            geometry.height,
+        )),
+        None => saved_overlay_geometry(app, window),
+    }
 }
 
 /// 浮窗可点区域 = 内容框那一块矩形，整屏其余地方点击穿透。
 #[cfg(target_os = "linux")]
-fn set_overlay_input_region(
-    gtk_window: &gtk::ApplicationWindow,
-    screen_w: i32,
-    screen_h: i32,
-    x: i32,
-    y: i32,
-) {
+fn set_overlay_input_region(gtk_window: &gtk::ApplicationWindow, geometry: VoiceOverlayGeometry) {
     use gtk::prelude::*;
-    let Some(gdk_window) = gtk_window.window() else { return };
+    let Some(gdk_window) = gtk_window.window() else {
+        return;
+    };
     use gtk::cairo;
     let region = cairo::Region::create();
-    let x0 = x.clamp(0, screen_w.max(1));
-    let y0 = y.clamp(0, screen_h.max(1));
-    let width = VOICE_OVERLAY_WIDTH.min((screen_w - x0).max(0));
-    let height = VOICE_OVERLAY_HEIGHT.min((screen_h - y0).max(0));
-    if width > 0 && height > 0 {
-        let _ = region.union_rectangle(&cairo::RectangleInt::new(x0, y0, width, height));
-    }
+    let _ = region.union_rectangle(&cairo::RectangleInt::new(
+        geometry.x,
+        geometry.y,
+        geometry.width,
+        geometry.height,
+    ));
     gdk_window.input_shape_combine_region(&region, 0, 0);
 }
 
@@ -487,12 +707,13 @@ fn refresh_overlay_input_region<R: Runtime>(
     window: &WebviewWindow<R>,
     gtk_window: &gtk::ApplicationWindow,
 ) -> Result<(), String> {
-    use gtk::prelude::*;
-    let display = gtk_window.display();
-    // Wayland 与 X11 都要设：整屏透明 surface 不设 input region 就会把整个桌面吞掉。
-    let (x, y) = overlay_box_origin(app, window)?;
-    let (_, _, screen_w, screen_h) = usable_area(app, &display)?;
-    set_overlay_input_region(gtk_window, screen_w, screen_h, x, y);
+    let geometry = current_overlay_geometry(app, window)?;
+    set_overlay_input_region(gtk_window, geometry);
+    if overlay_visible() {
+        window
+            .emit("voice-overlay-geometry-changed", geometry)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -546,9 +767,15 @@ fn position_overlay_window<R: Runtime>(
     window: &WebviewWindow<R>,
 ) -> Result<(), String> {
     let (origin_x, origin_y, _, _) = usable_area(app, window)?;
-    let (x, y) = overlay_box_origin(app, window)?;
+    let geometry = current_overlay_geometry(app, window)?;
     window
-        .set_position(tauri::PhysicalPosition::new(origin_x + x, origin_y + y))
+        .set_size(tauri::LogicalSize::new(geometry.width, geometry.height))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_position(tauri::LogicalPosition::new(
+            origin_x + geometry.x,
+            origin_y + geometry.y,
+        ))
         .map_err(|error| error.to_string())
 }
 
@@ -562,7 +789,7 @@ pub fn prepare_overlay<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 fn show_ball_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     // 浮窗已展开时不再叠球（唤醒流的语义）。判据只能是意图状态：
     // 同一轮里刚发出去的 hide() 还在 GLib 队列里，读 is_visible() 会拿到旧值。
-    if OVERLAY_INTENT_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) {
+    if overlay_visible() {
         return Ok(());
     }
     if let Some(window) = app.get_webview_window(VOICE_BALL_LABEL) {
@@ -572,10 +799,7 @@ fn show_ball_inner<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         window
             .emit(
                 "voice-ball-shown",
-                serde_json::json!({
-                    "rightMargin": preference.right_margin,
-                    "bottomMargin": preference.bottom_margin,
-                }),
+                ball_position_payload(preference.right_margin, preference.bottom_margin),
             )
             .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
@@ -640,116 +864,212 @@ pub async fn hide_voice_overlay<R: Runtime>(
     }
     match reason.as_deref() {
         None => hide_voice_overlay_inner(app).await,
-        Some("handoff") => hide_overlay(app, HideReason::Handoff).await,
+        Some("handoff") => hide_overlay(app, HideReason::Handoff, None).await,
         _ => Err("无效的浮窗关闭原因".to_owned()),
     }
 }
 
-/// 浮窗内容框当前的落点（surface 坐标）。窗口是全屏透明的，
-/// 前端按这个坐标摆 460×620 的框，位置真源在后端。
-#[tauri::command]
-pub fn get_voice_overlay_position<R: Runtime>(
-    app: AppHandle<R>,
-    window: WebviewWindow<R>,
-) -> Result<(i32, i32), String> {
-    if window.label() != VOICE_OVERLAY_LABEL {
-        return Err("只有语音输入弹窗能读取自身位置".to_owned());
+fn apply_overlay_geometry<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+) -> Result<VoiceOverlayGeometry, String> {
+    let geometry = current_overlay_geometry(app, window)?;
+    #[cfg(target_os = "linux")]
+    set_overlay_input_region(
+        &window.gtk_window().map_err(|error| error.to_string())?,
+        geometry,
+    );
+    #[cfg(not(target_os = "linux"))]
+    position_overlay_window(app, window)?;
+    if let Err(error) = window.emit("voice-overlay-geometry-changed", geometry) {
+        log::warn!("voice_overlay.geometry_event_failed error={error}");
     }
-    overlay_box_origin(&app, &window)
+    Ok(geometry)
 }
 
-/// 拖动结束：把位移折算进「相对悬浮球的偏移」并落盘，顺带刷新可点区域。
-/// 返回夹紧之后的落点，前端按它收尾（被屏幕边夹掉多少，这里说了算）。
+// 调用者持有窗口控制锁，设置保存与拖拽提交不能交错。
+pub(crate) fn apply_saved_overlay_geometry<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    clear_overlay_preview()?;
+    if let Some(window) = app.get_webview_window(VOICE_OVERLAY_LABEL) {
+        apply_overlay_geometry(app, &window)?;
+    }
+    Ok(())
+}
+
+fn require_overlay<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
+    if window.label() != VOICE_OVERLAY_LABEL {
+        return Err("只有语音输入弹窗能读写自身几何".to_owned());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub fn update_voice_overlay_offset<R: Runtime>(
+pub fn get_voice_overlay_geometry<R: Runtime>(
     app: AppHandle<R>,
     window: WebviewWindow<R>,
-    delta_x: i32,
-    delta_y: i32,
-) -> Result<(i32, i32), String> {
-    if window.label() != VOICE_OVERLAY_LABEL {
-        return Err("只有语音输入弹窗能移动自己".to_owned());
+) -> Result<VoiceOverlayGeometry, String> {
+    require_overlay(&window)?;
+    let _guard = window_control_lock().lock().map_err(|_| "语音窗口控制器不可用".to_owned())?;
+    apply_overlay_geometry(&app, &window)
+}
+
+#[tauri::command]
+pub fn cancel_voice_overlay_geometry<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    revision: u64,
+) -> Result<VoiceOverlayGeometry, String> {
+    require_overlay(&window)?;
+    let _guard = window_control_lock()
+        .lock()
+        .map_err(|_| "语音窗口控制器不可用".to_owned())?;
+    if revision == OVERLAY_GEOMETRY_REVISION.load(std::sync::atomic::Ordering::SeqCst) {
+        clear_overlay_preview()?;
     }
-    #[cfg(target_os = "linux")]
-    let usable = {
-        use gtk::prelude::*;
-        let display = window
-            .gtk_window()
-            .map_err(|error| error.to_string())?
-            .display();
-        let (_, _, width, height) = usable_area(&app, &display)?;
-        (width, height)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let usable = {
-        let (_, _, width, height) = usable_area(&app, &window)?;
-        (width, height)
-    };
-    let state = app.state::<crate::desktop_integration::DesktopIntegrationState>();
-    let ball = state.voice_ball();
-    let current = state.voice_overlay();
-    let ball_at = ball_origin(usable, ball.right_margin, ball.bottom_margin);
-    let before = overlay_origin(usable, ball_at, (current.offset_x, current.offset_y));
-    let (x, y) = overlay_origin(
-        usable,
-        ball_at,
-        (current.offset_x + delta_x, current.offset_y + delta_y),
-    );
-    // 球跟着浮窗走：球贴在浮窗右下角（offset 就是这两个尺寸的差）是这套几何的不变量。
-    // 球留在原地的话，浮窗收起来时球会出现在跟浮窗毫无关系的角落。
-    let ball_at = followed_ball_origin(usable, ball_at, (x - before.0, y - before.1));
-    // 落盘失败时前端会把框放回原处（看到的位置不能和记住的位置分叉），错误只在 webview
-    // 控制台里，app.log 里也留一条：否则「拖完弹回原位」只能靠猜。
-    let overlay_preference = crate::desktop_integration::VoiceOverlayPreference {
-        offset_x: x - ball_at.0,
-        offset_y: y - ball_at.1,
-    };
-    if let Err(error) = state.update_voice_overlay(overlay_preference, true) {
-        log::warn!("voice_overlay.offset_persist_failed error={error}");
-        return Err(error);
+    apply_overlay_geometry(&app, &window)
+}
+
+#[tauri::command]
+pub fn set_voice_overlay_geometry<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    persist: bool,
+    revision: u64,
+) -> Result<VoiceOverlayGeometry, String> {
+    require_overlay(&window)?;
+    let _guard = window_control_lock()
+        .lock()
+        .map_err(|_| "语音窗口控制器不可用".to_owned())?;
+    validate_overlay_revision(revision, OVERLAY_GEOMETRY_REVISION.load(std::sync::atomic::Ordering::SeqCst))?;
+    if !OVERLAY_GEOMETRY_EDITABLE.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("浮窗已隐藏或正在关闭，已取消几何调整".to_owned());
     }
-    let (right_margin, bottom_margin) = (
-        (usable.0 - VOICE_BALL_SIZE - ball_at.0).max(0),
-        (usable.1 - VOICE_BALL_SIZE - ball_at.1).max(0),
-    );
-    let ball_preference = crate::desktop_integration::VoiceBallPreference {
-        right_margin,
-        bottom_margin,
-        ..ball
-    };
-    if let Err(error) = state.update_voice_ball(ball_preference, true) {
-        log::warn!("voice_ball.margin_persist_failed error={error}");
-        return Err(error);
-    }
-    // 球窗口是常驻的，前端只在挂载时读一次 margin：后端改了不通知，球画的位置和
-    // input region 算的位置就分叉（既有注释警告过这个坑），浮窗收起来时球还停在拖走前的地方。
-    if let Some(ball_window) = app.get_webview_window(VOICE_BALL_LABEL) {
-        let _ = ball_window.emit(
-            "voice-ball:set-margins",
-            serde_json::json!({ "rightMargin": right_margin, "bottomMargin": bottom_margin }),
-        );
-    }
-    #[cfg(target_os = "linux")]
-    if let Ok(gtk_window) = window.gtk_window() {
-        if let Err(error) = refresh_overlay_input_region(&app, &window, &gtk_window) {
-            log::warn!("voice_overlay.input_region_failed error={error}");
+    let before = saved_overlay_geometry(&app, &window)?;
+    let usable = (before.usable_width, before.usable_height);
+    let geometry = bounded_overlay_geometry(usable, x, y, width, height);
+    *overlay_preview()
+        .lock()
+        .map_err(|_| "浮窗几何状态不可用".to_owned())? = Some(geometry);
+    let result = (|| {
+        apply_overlay_geometry(&app, &window)?;
+        if persist {
+            use crate::desktop_integration::{
+                POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH,
+            };
+            let state = app.state::<crate::desktop_integration::DesktopIntegrationState>();
+            let (size, ball, _) = state.overlay_preferences()?;
+            // 小屏仅裁显示尺寸，拖动不能丢掉用户保存的合法尺寸。
+            let width = if usable.0 < POPUP_MIN_WIDTH || width == before.width {
+                size.width
+            } else {
+                width.clamp(POPUP_MIN_WIDTH, POPUP_MAX_WIDTH)
+            };
+            let height = if usable.1 < POPUP_MIN_HEIGHT || height == before.height {
+                size.height
+            } else {
+                height.clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
+            };
+            let ball_at = current_ball_origin(&app, usable, ball.right_margin, ball.bottom_margin);
+            let moved = (geometry.x - before.x, geometry.y - before.y);
+            let native = rendered_ball(&app);
+            let (right_margin, bottom_margin, followed) = if let Some(native) = native {
+                let followed = (
+                    (ball_at.0 + moved.0)
+                        .clamp(0, (native.surface.0 as f64 - native.width).max(0.0).floor() as i32),
+                    (ball_at.1 + moved.1)
+                        .clamp(0, (native.surface.1 as f64 - native.height).max(0.0).floor() as i32),
+                );
+                let css = ball_layout()
+                    .lock()
+                    .map_err(|_| "悬浮球布局状态不可用")?
+                    .css
+                    .ok_or("悬浮球布局尚未就绪")?;
+                let right = (css.right_margin as f64
+                    - (followed.0 - ball_at.0) as f64 / native.scale_x)
+                    .round()
+                    .max(0.0) as i32;
+                let bottom = (css.bottom_margin as f64
+                    - (followed.1 - ball_at.1) as f64 / native.scale_y)
+                    .round()
+                    .max(0.0) as i32;
+                (right, bottom, followed)
+            } else {
+                let followed = followed_ball_origin(usable, ball_at, moved);
+                (
+                    (usable.0 - VOICE_BALL_SIZE - followed.0).max(0),
+                    (usable.1 - VOICE_BALL_SIZE - followed.1).max(0),
+                    followed,
+                )
+            };
+            let popup = state.persist_overlay_geometry(
+                width,
+                height,
+                crate::desktop_integration::VoiceBallPreference {
+                    right_margin,
+                    bottom_margin,
+                    ..ball
+                },
+                crate::desktop_integration::VoiceOverlayPreference {
+                    offset_x: geometry.x - followed.0,
+                    offset_y: geometry.y - followed.1,
+                },
+            )?;
+            clear_overlay_preview()?;
+            ball_layout()
+                .lock()
+                .map_err(|_| "悬浮球布局状态不可用")?
+                .move_to(right_margin, bottom_margin);
+            if let Some(ball_window) = app.get_webview_window(VOICE_BALL_LABEL) {
+                let _ = ball_window.emit(
+                    "voice-ball:set-margins",
+                    ball_position_payload(right_margin, bottom_margin),
+                );
+                #[cfg(target_os = "linux")]
+                if let Ok(gtk_window) = ball_window.gtk_window() {
+                    if let Err(error) = refresh_ball_input_region(&app, &gtk_window) {
+                        log::warn!("voice_ball.input_region_failed error={error}");
+                    }
+                }
+            }
+            let _ = app.emit(
+                "desktop-integration-geometry-changed",
+                serde_json::json!({ "popupGeometry": popup }),
+            );
+
         }
+        let geometry = VoiceOverlayGeometry {
+            revision: OVERLAY_GEOMETRY_REVISION.load(std::sync::atomic::Ordering::SeqCst),
+            ..geometry
+        };
+        let _ = window.emit("voice-overlay-geometry-changed", geometry);
+        Ok(geometry)
+    })();
+    if let Err(error) = &result {
+        clear_overlay_preview()?;
+        if let Err(restore_error) = apply_overlay_geometry(&app, &window) {
+            log::error!("voice_overlay.geometry_restore_failed error={restore_error}");
+        }
+        log::warn!("voice_overlay.geometry_update_failed error={error}");
     }
-    Ok((x, y))
+    result
 }
 
 /// 前端「内容框已经收起来」的回执槽。
 ///
 /// 窗口 unmapped 后 webview 不会再渲染，合成器留住的最后一帧会在下次 map 时先亮出来：
-/// SpacemiT K3 实测先按旧落点画约 190ms，再跳到正确位置。所以隐藏前必须让最后一帧是空的。
-static OVERLAY_BLANK_ACK: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
-    OnceLock::new();
-static BALL_BLANK_ACK: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = OnceLock::new();
+/// K3DEB1 实测先按旧落点画约 190ms，再跳到正确位置。所以隐藏前必须让最后一帧是空的。
+type BlankAckSlot = Mutex<Option<(Option<u64>, tokio::sync::oneshot::Sender<()>)>>;
+static OVERLAY_BLANK_ACK: OnceLock<BlankAckSlot> = OnceLock::new();
+static BALL_BLANK_ACK: OnceLock<BlankAckSlot> = OnceLock::new();
 
 /// 前端不响应（卡死、还没加载）时的兜底：宁可闪一下，也不能让浮窗关不掉。
 const OVERLAY_BLANK_TIMEOUT_MS: u64 = 300;
 
-fn blank_ack_slot(label: &str) -> &'static Mutex<Option<tokio::sync::oneshot::Sender<()>>> {
+fn blank_ack_slot(label: &str) -> &'static BlankAckSlot {
     if label == VOICE_BALL_LABEL {
         BALL_BLANK_ACK.get_or_init(|| Mutex::new(None))
     } else {
@@ -761,20 +1081,25 @@ fn blank_ack_slot(label: &str) -> &'static Mutex<Option<tokio::sync::oneshot::Se
 fn request_surface_blank<R: Runtime>(
     app: &AppHandle<R>,
     label: &str,
+    close_id: Option<u64>,
 ) -> Option<tokio::sync::oneshot::Receiver<()>> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     match blank_ack_slot(label).lock() {
-        Ok(mut slot) => *slot = Some(sender),
+        Ok(mut slot) => *slot = Some((close_id, sender)),
         Err(_) => return None,
     }
-    if let Err(error) = app.emit_to(label, &format!("{label}-hidden"), ()) {
+    let payload = close_id.map(|id| serde_json::json!({ "closeId": id.to_string() }));
+    if let Err(error) = app.emit_to(label, &format!("{label}-hidden"), payload) {
         log::debug!("voice_surface.blank_notify_failed label={label} error={error}");
         return None;
     }
     Some(receiver)
 }
 
-async fn wait_surface_blanked(receiver: Option<tokio::sync::oneshot::Receiver<()>>, label: &str) -> bool {
+async fn wait_surface_blanked(
+    receiver: Option<tokio::sync::oneshot::Receiver<()>>,
+    label: &str,
+) -> bool {
     let Some(receiver) = receiver else {
         return false;
     };
@@ -801,16 +1126,25 @@ async fn wait_surface_blanked(receiver: Option<tokio::sync::oneshot::Receiver<()
 
 /// 前端收起内容框后的回执；收框那一帧已经提交给合成器，可以取消映射了。
 #[tauri::command]
-pub fn voice_overlay_blanked<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+pub fn voice_overlay_blanked<R: Runtime>(window: WebviewWindow<R>, close_id: String) -> Result<(), String> {
     if window.label() != VOICE_OVERLAY_LABEL {
         return Err("只有语音输入弹窗能报告已隐藏".to_owned());
     }
-    if let Ok(mut slot) = blank_ack_slot(VOICE_OVERLAY_LABEL).lock() {
-        if let Some(sender) = slot.take() {
-            let _ = sender.send(());
+    let id = close_id.parse::<u64>().map_err(|error| error.to_string())?;
+    resolve_blank_ack(VOICE_OVERLAY_LABEL, Some(id), true);
+    Ok(())
+}
+
+fn resolve_blank_ack(label: &str, id: Option<u64>, acknowledged: bool) {
+    if let Ok(mut slot) = blank_ack_slot(label).lock() {
+        if slot.as_ref().is_some_and(|(pending, _)| *pending == id) {
+            if let Some((_, sender)) = slot.take() {
+                if acknowledged {
+                    let _ = sender.send(());
+                }
+            }
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -818,93 +1152,102 @@ pub fn voice_ball_blanked<R: Runtime>(window: WebviewWindow<R>) -> Result<(), St
     if window.label() != VOICE_BALL_LABEL {
         return Err("只有悬浮球能报告自身已隐藏".to_owned());
     }
-    if let Ok(mut slot) = blank_ack_slot(VOICE_BALL_LABEL).lock() {
-        if let Some(sender) = slot.take() {
-            let _ = sender.send(());
-        }
-    }
+    resolve_blank_ack(VOICE_BALL_LABEL, None, true);
     Ok(())
 }
 
 pub(crate) async fn hide_voice_overlay_inner<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    hide_overlay(app, HideReason::Dismiss).await
+    hide_overlay(app, HideReason::Dismiss, None).await
 }
 
-/// 浮窗隐藏的三种语义：区别在于要不要清掉浮窗会话、要不要掐断正在跑的语音。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HideReason {
-    /// Esc / 关闭按钮：用户明确不要了，清会话 + 取消语音。
-    Dismiss,
-    /// 转写已交给主窗口：会话留着，顺手清掉语音残留。
-    Handoff,
-    /// 点到别处：窗口只是让位，会话和正在跑的语音都必须活着——
-    /// 用户从悬浮球就能看到它在干活，点回来继续。
-    FocusLoss,
+async fn on_overlay_main<R: Runtime, T: Send + 'static>(
+    app: &AppHandle<R>,
+    task: impl FnOnce(AppHandle<R>) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let app_on_main = app.clone();
+    app.run_on_main_thread(move || { let _ = send.send(task(app_on_main)); })
+        .map_err(|error| error.to_string())?;
+    recv.await.map_err(|error| error.to_string())?
 }
 
-async fn hide_overlay<R: Runtime>(app: AppHandle<R>, reason: HideReason) -> Result<(), String> {
-    let (close_generation, blanked) = {
-        let _guard = window_control_lock()
-            .lock()
-            .map_err(|_| "语音窗口控制器不可用".to_owned())?;
-        // 浮窗已经不在屏幕上时，这次 hide 多半是隐藏动作自己引出来的失焦回声
-        // （日志里 Dismiss 后面总跟着一条 FocusLoss）。它没有可见性可改，
-        // 却会把代次顶掉；而唤醒流程是拿着唤醒那一刻的代次去请求 show 的，
-        // 代次被顶掉就等于静默放弃显示。
-        if !OVERLAY_INTENT_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(());
+fn restore_overlay_content<R: Runtime>(app: &AppHandle<R>) {
+    OVERLAY_GEOMETRY_EDITABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+    // A blank request also invalidated old frontend geometry.
+    if let Err(error) = clear_overlay_preview().and_then(|()| {
+        app.emit_to(VOICE_OVERLAY_LABEL, "voice-overlay-shown", ()).map_err(|error| error.to_string())
+    }) {
+        log::warn!("voice_overlay.restore_content_failed error={error}");
+    }
+}
+
+async fn hide_overlay<R: Runtime>(
+    app: AppHandle<R>, reason: HideReason, recheck: Option<u64>,
+) -> Result<(), String> {
+    let close = on_overlay_main(&app, move |app| {
+        let window = app.get_webview_window(VOICE_OVERLAY_LABEL);
+        if let Some(generation) = recheck {
+            if !lifecycle().take_recheck(generation) {
+                return Ok(None);
+            }
+            let Some(window) = &window else { return Ok(None) };
+            if window.is_focused().map_err(|error| error.to_string())? {
+                return Ok(None);
+            }
         }
-        let generation = WINDOW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let close_id = lifecycle().begin_close(reason);
+        let Some(close_id) = close_id else { return Ok(None) };
+        OVERLAY_GEOMETRY_EDITABLE.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Geometry cleanup must not prevent a real native hide.
+        if let Err(error) = clear_overlay_preview().and_then(|()| {
+            window.as_ref().map_or(Ok(()), |window| apply_overlay_geometry(&app, window).map(|_| ()))
+        }) {
+            log::warn!("voice_overlay.close_geometry_failed error={error}");
+        }
         if reason == HideReason::Dismiss {
             let _ = app.emit_to(VOICE_OVERLAY_LABEL, "voice-overlay-dismissed", ());
         }
-        (generation, request_surface_blank(&app, VOICE_OVERLAY_LABEL))
-    };
-    // 先让前端把框收起来：这一步之后窗口里的最后一帧是空的，下次 map 才不会先亮出旧位置。
+        Ok(Some((close_id, request_surface_blank(&app, VOICE_OVERLAY_LABEL, Some(close_id)))))
+    }).await?;
+    let Some((close_id, blanked)) = close else { return Ok(()) };
     wait_surface_blanked(blanked, VOICE_OVERLAY_LABEL).await;
-    // 失焦只是让位，不能掐断正在跑的录音或 followup 追问。
-    if reason != HideReason::FocusLoss {
+    resolve_blank_ack(VOICE_OVERLAY_LABEL, Some(close_id), false);
+    if reason != HideReason::FocusLoss && lifecycle().is_closing(close_id) {
         let _ = tokio::time::timeout(
-     std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500),
             crate::voice_tool::cancel_observed(&app),
- )
-        .await;
+        ).await;
     }
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let callback_app = app.clone();
-    app.run_on_main_thread(move || {
-        let result = (|| {
-            let _guard = window_control_lock()
-                .lock()
-                .map_err(|_| "语音窗口控制器不可用".to_owned())?;
-            if voice_overlay_generation() != close_generation {
+    on_overlay_main(&app, move |app| {
+        if !lifecycle().is_closing(close_id) {
+            log::debug!("voice_overlay.close_superseded generation={close_id} reason={reason:?}");
+            return Ok(());
+        }
+        if let Some(window) = app.get_webview_window(VOICE_OVERLAY_LABEL) {
+            // A GTK focus gain can precede its queued Tauri event.
+            if reason == HideReason::FocusLoss
+                && window.is_focused().unwrap_or(false)
+                && lifecycle().focus_gained()
+            {
+                restore_overlay_content(&app);
                 return Ok(());
             }
-            OVERLAY_INTENT_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
-            if let Some(window) = callback_app.get_webview_window(VOICE_OVERLAY_LABEL) {
-                window.hide().map_err(|error| error.to_string())?;
+            if let Err(error) = window.hide() {
+                lifecycle().abort_close(close_id);
+                restore_overlay_content(&app);
+                return Err(error.to_string());
             }
-            if callback_app
-                .state::<crate::desktop_integration::DesktopIntegrationState>()
-                .voice_ball()
-                .visible
-            {
-                // 这里不能改 margin：input region 按落盘 margin 算，而前端球位只在挂载时读一次，
-                // 后端偷偷改就会让「球画在哪」和「哪儿能点」分叉，球直接点不动（SpacemiT K3 实测）。
-                show_ball_inner(&callback_app)
-            } else if let Some(ball) = callback_app.get_webview_window(VOICE_BALL_LABEL) {
-                ball.hide().map_err(|error| error.to_string())
-            } else {
-                Ok(())
-            }
-        })();
-        let _ = sender.send(result);
-    })
-    .map_err(|error| error.to_string())?;
-    let hidden = receiver.await.map_err(|error| error.to_string())?;
-    // 隐藏路径原来一声不响，失焦/关闭/交接分不清，排查只能猜。
-    log::debug!("voice_overlay.hide reason={reason:?}");
-    hidden
+        }
+        lifecycle().closed(close_id);
+        log::debug!("voice_overlay.hide reason={reason:?} generation={close_id}");
+        if app.state::<crate::desktop_integration::DesktopIntegrationState>().voice_ball().visible {
+            show_ball_inner(&app)
+        } else if let Some(ball) = app.get_webview_window(VOICE_BALL_LABEL) {
+            ball.hide().map_err(|error| error.to_string())
+        } else {
+            Ok(())
+        }
+    }).await
 }
 
 /// 让浮窗拿到键盘焦点，两段缺一段都打不了字：
@@ -914,27 +1257,30 @@ async fn hide_overlay<R: Runtime>(app: AppHandle<R>, reason: HideReason) -> Resu
 ///    而 `WebviewWindow::set_focus()` 只走第 1 段——这是浮窗一直打不了字的根因。
 /// 用 glib idle 延后：它的优先级低于 tao 的窗口请求通道，天然排在 show_all() 之后；
 /// `run_on_main_thread` 在主线程会内联执行，不能当延后手段。
-fn request_overlay_focus<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
+fn request_overlay_focus<R: Runtime>(window: &WebviewWindow<R>, first_show: bool) {
+    let Some(generation) = lifecycle().request_focus() else { return };
     #[cfg(target_os = "linux")]
     {
         let window = window.clone();
-        let scheduled = app.run_on_main_thread(move || {
-            gtk::glib::idle_add_local_once(move || {
+        gtk::glib::idle_add_local_once(move || {
+            if !lifecycle().take_focus_request(generation) {
+                return;
+            }
+            let already_focused = window.is_focused().unwrap_or(false);
+            if !already_focused {
                 if let Err(error) = window.set_focus() {
                     log::warn!("voice_overlay.focus_window_failed error={error}");
                 }
+            }
+            if first_show || !already_focused {
                 if let Err(error) = window.as_ref().set_focus() {
                     log::warn!("voice_overlay.focus_webview_failed error={error}");
                 }
-            });
+            }
         });
-        if let Err(error) = scheduled {
-            log::warn!("voice_overlay.focus_schedule_failed error={error}");
-        }
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = app;
+    if lifecycle().take_focus_request(generation) && !window.is_focused().unwrap_or(false) {
         if let Err(error) = window.set_focus() {
             log::warn!("voice_overlay.focus_window_failed error={error}");
         }
@@ -944,6 +1290,14 @@ fn request_overlay_focus<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<
 pub(crate) fn show_voice_overlay_inner<R: Runtime>(
     app: AppHandle<R>,
     expected_generation: Option<u64>,
+) -> Result<(), String> {
+    open_overlay_on_main(app, expected_generation, None)
+}
+
+fn open_overlay_on_main<R: Runtime>(
+    app: AppHandle<R>,
+    expected_generation: Option<u64>,
+    input: Option<(&str, Option<String>)>,
 ) -> Result<(), String> {
     let _guard = window_control_lock()
         .lock()
@@ -960,28 +1314,51 @@ pub(crate) fn show_voice_overlay_inner<R: Runtime>(
         .get_webview_window(VOICE_OVERLAY_LABEL)
         .ok_or_else(|| "语音输入弹窗创建失败".to_owned())?;
     #[cfg(target_os = "linux")]
-    position_overlay_surface(&app, &window, false)?;
-    #[cfg(not(target_os = "linux"))]
-    position_overlay_window(&app, &window)?;
-    // 记在 show 之前：宽限期要覆盖 show/set_focus 期间的焦点抖动。
-    OVERLAY_SHOWN_AT_MS.store(process_uptime_ms(), std::sync::atomic::Ordering::SeqCst);
-    window.show().map_err(|error| error.to_string())?;
-    window
-        .emit("voice-overlay-shown", ())
-        .map_err(|error| error.to_string())?;
-    request_overlay_focus(&app, &window);
-    // 意图置位放在成功路径末尾：show 失败时保持 false，免得球被永久挡掉。
-    let was_visible = OVERLAY_INTENT_VISIBLE.swap(true, std::sync::atomic::Ordering::SeqCst);
-    let generation = WINDOW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if lifecycle().renderer_retry_pending() {
+        // Only an explicit open replenishes an exhausted recovery budget.
+        window.reload().map_err(|error| error.to_string())?;
+        lifecycle().renderer_retry_requested();
+        crate::window_health::record(&app, "action=retry_on_open window=voice-overlay");
+    }
+    let needs_show = lifecycle().needs_show();
+    let was_visible = overlay_visible();
+    if needs_show {
+        clear_overlay_preview()?;
+        #[cfg(target_os = "linux")]
+        position_overlay_surface(&app, &window, false)?;
+        #[cfg(not(target_os = "linux"))]
+        position_overlay_window(&app, &window)?;
+        window.show().map_err(|error| error.to_string())?;
+    }
+    if let Some((mode, revision)) = input {
+        let changed = lifecycle().set_screenshot(mode == "screenshot");
+        if needs_show || changed || mode == "screenshot" {
+            if let Err(error) = window.emit("voice-overlay-opened", serde_json::json!({
+                "mode": mode, "voiceInputRevision": revision,
+            })) {
+                log::warn!("voice_overlay.open_event_failed error={error}");
+            }
+        }
+    }
+    if !needs_show {
+        request_overlay_focus(&window, false);
+        return Ok(());
+    }
+    let generation = lifecycle().shown(Instant::now());
+    OVERLAY_GEOMETRY_EDITABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Err(error) = window.emit("voice-overlay-shown", ()) {
+        log::warn!("voice_overlay.show_event_failed error={error}");
+    }
+    request_overlay_focus(&window, true);
     log::debug!("voice_overlay.show generation={generation} was_visible={was_visible}");
     if !was_visible && app.get_webview_window(VOICE_BALL_LABEL).is_some() {
-        let blanked = request_surface_blank(&app, VOICE_BALL_LABEL);
+        let blanked = request_surface_blank(&app, VOICE_BALL_LABEL, None);
         let hide_app = app.clone();
         tauri::async_runtime::spawn(async move {
             let blanked = wait_surface_blanked(blanked, VOICE_BALL_LABEL).await;
             let callback_app = hide_app.clone();
             let _ = hide_app.run_on_main_thread(move || {
-                if OVERLAY_INTENT_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) {
+                if overlay_visible() {
                     if let Some(ball) = callback_app.get_webview_window(VOICE_BALL_LABEL) {
                         #[cfg(target_os = "linux")]
                         if let Ok(gtk_window) = ball.gtk_window() {
@@ -1005,69 +1382,187 @@ pub(crate) fn show_voice_overlay_inner<R: Runtime>(
 }
 
 #[tauri::command]
-pub fn show_voice_overlay<R: Runtime>(
+pub async fn show_voice_overlay<R: Runtime>(
     app: AppHandle<R>,
     expected_generation: Option<u64>,
     window: WebviewWindow<R>,
 ) -> Result<(), String> {
     if !matches!(window.label(), VOICE_BALL_LABEL | VOICE_OVERLAY_LABEL) {
-        return Err("该窗口不能打开语音输入弹窗".to_owned());
+        return Err("该窗口不能打开快速对话".to_owned());
     }
-    if window.label() == VOICE_BALL_LABEL {
-        app.emit_to(
-            VOICE_OVERLAY_LABEL,
-            "voice-overlay-opened",
-            serde_json::json!({"mode": "voice"}),
-        )
-        .map_err(|error| error.to_string())?;
-    }
-    show_voice_overlay_inner(app, expected_generation)
+    on_overlay_main(&app, move |app| {
+        let mode = crate::input_policy::overlay_input_mode("keyboard");
+        open_overlay_on_main(app, expected_generation, Some((mode, None)))
+    })
+    .await
 }
 
-/// 托盘只负责打开浮窗，不替用户开始录音。
+/// 托盘单击保留快速对话入口，并始终使用键盘输入。
 pub fn open_from_tray(app: &AppHandle) -> Result<(), String> {
-    show_overlay_for_app(app, "keyboard", "tray_open")
+    show_overlay_for_app(app, "tray_open", "keyboard", None)
 }
 
-/// 全局快捷键入口：打开浮窗并立即开始一次手动录音，省掉用户在浮窗里再点一次小球。
+/// 历史语音快捷键入口不允许启动录音或显示语音窗口。
+pub fn open_for_voice_listen(_app: &AppHandle) -> Result<(), String> {
+    crate::input_policy::ensure_voice_input()
+}
+
+/// 全局截图入口：先选区取图，成功了再显示浮窗。
 ///
-/// 录音动作走 `start_manual_asr`，事件由语音服务的缓冲重放兜住浮窗尚未挂载监听的窗口期。
-pub fn open_for_voice_listen(app: &AppHandle) -> Result<(), String> {
-    show_overlay_for_app(app, "voice", "shortcut_open")?;
-    let listen_app = app.clone();
+/// 顺序不能反：浮窗一出现就会抢焦点，选区还没结束就弹窗会把拖框打断。
+pub fn open_for_screenshot(app: &AppHandle) -> Result<(), String> {
+    if !app.state::<crate::desktop_integration::DesktopIntegrationState>().screenshot_enabled() {
+        return Err("截图问 Bibit 已关闭".to_owned());
+    }
+    let voice_revision = app.state::<crate::voice_tool::VoiceSessionState>().input_revision();
+    let selection = app.state::<crate::status_popup::conversation::ConversationCoordinator>().screenshot_selection();
+    let configured = app.state::<crate::desktop_integration::DesktopIntegrationState>().screenshot_provider();
+    let capture_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = crate::voice_tool::start_manual_asr().await {
-            log::error!("voice_overlay.shortcut_listen_failed error={error}");
-            // 语音服务不可用时把原因送进浮窗，用户看到失败提示而不是毫无反应。
-            let _ = listen_app.emit_to(
-                VOICE_OVERLAY_LABEL,
-                crate::voice_tool::VOICE_TOOL_EVENT,
-                serde_json::json!({
-                    "event": "error",
-                    "code": "MANUAL_ASR_UNAVAILABLE",
-                    "message": error,
+        let manager = capture_app.state::<std::sync::Arc<crate::runtime::manager::RuntimeManager>>();
+        let target_id = match manager.active_gateway().await {
+            Ok(gateway) => {
+                if let Err(error) = crate::screenshot::commands::ensure_screenshot_attachments(&gateway.capabilities()) {
+                    handle_screenshot_capture(&capture_app, Err(error), voice_revision).await;
+                    return;
+                }
+                gateway.target_id()
+            }
+            Err(error) => {
+                capture_app.state::<crate::screenshot::commands::ScreenshotInbox>().fail(crate::screenshot::commands::ScreenshotError {
+                    kind: "runtime_unavailable".to_owned(), message: format!("Runtime 不可用：{}", error.message),
+                });
+                let _ = capture_app.emit_to(VOICE_OVERLAY_LABEL, "screenshot-pending", ());
+                if let Err(error) = show_overlay_for_app(&capture_app, "screenshot_open", "screenshot", Some(voice_revision.clone())) {
+                    log::error!("screenshot.overlay_open_failed error={error}");
+                }
+                return;
+            }
+        };
+        let session_id = if selection.target_id.as_deref() == Some(target_id.as_str()) { selection.selected_session_id } else { None };
+        let outcome: Result<_, crate::screenshot::commands::ScreenshotError> =
+            match tauri::async_runtime::spawn_blocking(move || {
+                crate::screenshot::commands::capture_now(session_id, target_id, configured)
+            })
+            .await
+            {
+                Ok(Ok(capture)) => Ok(capture),
+                Ok(Err(error)) => Err(error.into()),
+                Err(error) => Err(crate::screenshot::commands::ScreenshotError {
+                    kind: "failed".to_owned(),
+                    message: format!("截图任务失败：{error}"),
                 }),
-            );
-        }
+            };
+        let outcome = outcome.map(|mut capture| {
+            capture.voice_input_revision = Some(voice_revision.clone());
+            capture
+        });
+        handle_screenshot_capture(&capture_app, outcome, voice_revision).await;
     });
     Ok(())
 }
 
-fn show_overlay_for_app(app: &AppHandle, mode: &str, log_tag: &str) -> Result<(), String> {
+/// 处理一次截图结果；取消/忙不进入收件箱、不发事件、也不显示浮窗。
+async fn handle_screenshot_capture<R: Runtime>(
+    app: &AppHandle<R>,
+    result: Result<
+        crate::screenshot::commands::ScreenshotCapture,
+        crate::screenshot::commands::ScreenshotError,
+    >,
+    voice_revision: String,
+) {
+    let failure = match result {
+        Ok(capture) => {
+            let manager = app.state::<std::sync::Arc<crate::runtime::manager::RuntimeManager>>();
+            let target_changed = manager
+                .active_gateway()
+                .await
+                .map_or(true, |gateway| gateway.target_id() != capture.target_id);
+            let session_deleted = capture.session_id.as_deref().is_some_and(|session| {
+                app.state::<crate::status_popup::conversation::ConversationCoordinator>()
+                    .session_is_deleted(session, Some(&capture.target_id))
+            });
+            if !app
+                .state::<crate::desktop_integration::DesktopIntegrationState>()
+                .screenshot_enabled()
+                || target_changed
+                || session_deleted
+            {
+                let cleanup_error =
+                    crate::screenshot::commands::discard_captures(vec![capture.path.clone()])
+                        .err()
+                        .inspect(|error| {
+                            log::error!("screenshot.disabled_cleanup_failed error={error}")
+                        });
+                if cleanup_error.is_some() {
+                    if let Err(error) = app.state::<crate::screenshot::commands::ScreenshotInbox>().push_cleanup_only(capture) {
+                        log::error!("screenshot.cleanup_retry_failed error={error}");
+                    }
+                }
+                if target_changed {
+                    let message = match cleanup_error {
+                        Some(error) => {
+                            format!("Runtime 已切换，请重新截图（本地清理失败：{error}）")
+                        }
+                        None => "Runtime 已切换，请重新截图".to_owned(),
+                    };
+                    app.state::<crate::screenshot::commands::ScreenshotInbox>()
+                        .fail(crate::screenshot::commands::ScreenshotError {
+                            kind: "target_changed".to_owned(),
+                            message,
+                        });
+                    let _ = app.emit_to(VOICE_OVERLAY_LABEL, "screenshot-pending", ());
+                    let _ = show_overlay_for_app(app, "screenshot_open", "screenshot", Some(voice_revision));
+                } else if let Some(error) = cleanup_error {
+                    app.state::<crate::screenshot::commands::ScreenshotInbox>()
+                        .fail(crate::screenshot::commands::ScreenshotError {
+                            kind: "cleanup_failed".to_owned(),
+                            message: format!("截图已失效，但本地文件清理失败：{error}"),
+                        });
+                    let _ = app.emit_to(VOICE_OVERLAY_LABEL, "screenshot-pending", ());
+                }
+                return;
+            }
+            if let Err(error) = app
+                .state::<crate::screenshot::commands::ScreenshotInbox>()
+                .push(capture)
+            {
+                log::error!("screenshot.inbox_failed error={error}");
+                return;
+            }
+            let _ = app.emit_to(VOICE_OVERLAY_LABEL, "screenshot-pending", ());
+            None
+        }
+        Err(error) if is_silent_capture_error(&error.kind) => {
+            log::info!("screenshot.shortcut_ignored kind={}", error.kind);
+            return;
+        }
+        Err(error) => Some(error),
+    };
+    if let Some(error) = failure {
+        app.state::<crate::screenshot::commands::ScreenshotInbox>()
+            .fail(error);
+        let _ = app.emit_to(VOICE_OVERLAY_LABEL, "screenshot-pending", ());
+    }
+    if let Err(error) = show_overlay_for_app(app, "screenshot_open", "screenshot", Some(voice_revision)) {
+        log::error!("screenshot.overlay_open_failed error={error}");
+    }
+}
+
+/// 打开浮窗并通知前端进入指定形态。
+///
+/// 悬浮球与托盘使用键盘输入，截图保留其附件和焦点生命周期。
+fn show_overlay_for_app<R: Runtime>(app: &AppHandle<R>, log_tag: &str, mode: &'static str, voice_revision: Option<String>) -> Result<(), String> {
+    let mode = crate::input_policy::overlay_input_mode(mode);
     let callback_app = app.clone();
-    let mode = mode.to_owned();
     let log_tag = log_tag.to_owned();
     app.run_on_main_thread(move || {
         let result = (|| {
-            prepare_overlay(&callback_app)?;
-            callback_app
-                .emit_to(
-                    VOICE_OVERLAY_LABEL,
-                    "voice-overlay-opened",
-                    serde_json::json!({"mode": mode}),
-                )
-                .map_err(|error| error.to_string())?;
-            show_voice_overlay_inner(callback_app, None)
+            if voice_revision.as_ref().is_some_and(|revision|
+                callback_app.state::<crate::voice_tool::VoiceSessionState>().input_revision() != *revision) {
+                return Ok(());
+            }
+            open_overlay_on_main(callback_app, None, Some((mode, voice_revision)))
         })();
         if let Err(error) = result {
             log::error!("voice_overlay.{log_tag}_failed error={error}");
@@ -1088,60 +1583,24 @@ fn ball_layer(
         .map_err(Clone::clone)
 }
 
+/// 按实际渲染的圆形限制输入，其余区域点击穿透。
 #[cfg(target_os = "linux")]
-/// 球所在圆的逐行覆盖：返回 (x, y, width)，坐标是窗口局部坐标（窗口 = 整屏）。
-/// 每行只发一个矩形，union 次数从 O(r²) 降到 O(r)。
-#[cfg(target_os = "linux")]
-fn ball_input_rows(
-    screen_w: i32,
-    screen_h: i32,
-    right_margin: i32,
-    bottom_margin: i32,
-) -> Vec<(i32, i32, i32)> {
-    let radius = VOICE_BALL_SIZE / 2;
-    let center_x = screen_w - right_margin - radius;
-    let center_y = screen_h - bottom_margin - radius;
-    let mut rows = Vec::new();
-    for dy in -radius..=radius {
-        let y = center_y + dy;
-        if y < 0 || y >= screen_h {
-            continue;
-        }
-        let half = ((radius * radius - dy * dy) as f64).sqrt() as i32;
-        let x0 = (center_x - half).max(0);
-        let x1 = (center_x + half).min(screen_w - 1);
-        if x1 < x0 {
-            continue;
-        }
-        rows.push((x0, y, x1 - x0 + 1));
-    }
-    rows
-}
-
-/// 把窗口 input region 限制成球所在的圆，其余区域点击直接穿透。
-/// 全屏 overlay 靠它维持“透明且不挡桌面”，漏掉这一步整屏都会吞点击。
-#[cfg(target_os = "linux")]
-fn set_ball_input_region(
-    gtk_window: &gtk::ApplicationWindow,
-    screen_w: i32,
-    screen_h: i32,
-    right_margin: i32,
-    bottom_margin: i32,
-) {
+fn set_ball_input_region(window: &gtk::ApplicationWindow, size: (i32, i32)) {
     use gtk::prelude::*;
-    if let Some(gdk_window) = gtk_window.window() {
-        use gtk::cairo;
-        let region = cairo::Region::create();
-        if !OVERLAY_INTENT_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) {
-            for (x, y, width) in ball_input_rows(screen_w, screen_h, right_margin, bottom_margin) {
-                let _ = region.union_rectangle(&cairo::RectangleInt::new(x, y, width, 1));
+    if let Some(gdk_window) = window.window() {
+        let region = gtk::cairo::Region::create();
+        if !overlay_visible() {
+            if let Some(ball) = ball_layout().lock().ok().and_then(|layout| layout.native(size)) {
+                for (x, y, width) in ball.input_rows(size) {
+                    let _ = region.union_rectangle(&gtk::cairo::RectangleInt::new(x, y, width, 1));
+                }
             }
         }
         gdk_window.input_shape_combine_region(&region, 0, 0);
     }
 }
 
-/// 按当前偏好与窗口实际尺寸刷新 input region。
+/// 原生尺寸变化使旧 viewport 失效；等前端重新测量后再接受输入。
 #[cfg(target_os = "linux")]
 fn refresh_ball_input_region<R: Runtime>(
     app: &AppHandle<R>,
@@ -1149,9 +1608,6 @@ fn refresh_ball_input_region<R: Runtime>(
 ) -> Result<(), String> {
     use gtk::prelude::*;
     let display = window.display();
-    if display.type_().name() != "GdkWaylandDisplay" {
-        return Ok(());
-    }
     let preference = app
         .state::<crate::desktop_integration::DesktopIntegrationState>()
         .voice_ball();
@@ -1164,13 +1620,27 @@ fn refresh_ball_input_region<R: Runtime>(
     let area = monitor.workarea();
     let (width, height) =
         laid_out_surface_size(window, &monitor).unwrap_or((area.width(), area.height()));
-    set_ball_input_region(
-        window,
-        width,
-        height,
-        preference.right_margin,
-        preference.bottom_margin,
-    );
+    let size = if display.type_().name() == "GdkWaylandDisplay" {
+        (width, height)
+    } else {
+        window.size()
+    };
+    let changed = ball_layout()
+        .lock()
+        .map_err(|_| "悬浮球布局状态不可用")?
+        .resize(size);
+    if display.type_().name() == "GdkWaylandDisplay" {
+        set_ball_input_region(window, size);
+    }
+    if changed {
+        if let Some(ball) = app.get_webview_window(VOICE_BALL_LABEL) {
+            ball.emit(
+                "voice-ball:measure",
+                ball_position_payload(preference.right_margin, preference.bottom_margin),
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -1205,7 +1675,9 @@ fn position_ball<R: Runtime>(
         layer.set_monitor(&gtk_window, monitor)?;
 
         // 全屏锚定：四边 anchor，0 margin
-        use crate::status_popup::linux::layer_shell::{EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, EDGE_BOTTOM};
+        use crate::status_popup::linux::layer_shell::{
+            EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP,
+        };
         for &edge in &[EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, EDGE_BOTTOM] {
             layer.set_anchor_edge(&gtk_window, edge, true)?;
         }
@@ -1232,41 +1704,126 @@ fn position_ball<R: Runtime>(
     Ok(wayland)
 }
 
-/// 更新悬浮球位置：前端拖动结束时从 CSS transform 反算 margin 并落盘。
-#[tauri::command]
-pub fn update_voice_ball_position<R: Runtime>(
-    app: AppHandle<R>,
-    window: WebviewWindow<R>,
-    right_margin: i32,
-    bottom_margin: i32,
-) -> Result<(), String> {
-    if window.label() != VOICE_BALL_LABEL {
-        return Err("只有悬浮球可以更新自身位置".to_owned());
-    }
-    let state = app.state::<crate::desktop_integration::DesktopIntegrationState>();
-    let mut preference = state.voice_ball();
-    preference.right_margin = right_margin.max(0);
-    preference.bottom_margin = bottom_margin.max(0);
-    state.update_voice_ball(preference, true)?;
-
+fn refresh_ball_layout<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    // Wayland 全屏窗口：球移动后 input region 要跟着挪，否则球挪走了还只有原位能点。
-    if let Ok(gtk_window) = window.gtk_window() {
-        if let Err(error) = refresh_ball_input_region(&app, &gtk_window) {
-            log::warn!("voice_ball.input_region_failed error={error}");
+    refresh_ball_input_region(app, &window.gtk_window().map_err(|error| error.to_string())?)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let size = window.inner_size().map_err(|e| e.to_string())?;
+        let scale = window.scale_factor().map_err(|e| e.to_string())?;
+        let changed = ball_layout().lock().map_err(|_| "悬浮球布局状态不可用")?.resize((
+            (size.width as f64 / scale).round() as i32,
+            (size.height as f64 / scale).round() as i32,
+        ));
+        if changed {
+            let preference = app.state::<crate::desktop_integration::DesktopIntegrationState>().voice_ball();
+            window.emit("voice-ball:measure", ball_position_payload(preference.right_margin, preference.bottom_margin))
+                .map_err(|error| error.to_string())?;
         }
     }
-
     Ok(())
 }
 
-/// 获取悬浮球当前位置：前端计算拖动后的 margin 需要知道拖动前的值。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceBallLayout {
+    revision: u64,
+    sequence: u64,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    viewport_width: f64,
+    viewport_height: f64,
+    right_margin: i32,
+    bottom_margin: i32,
+    persist: bool,
+}
+
+/// 布局回报与可选落盘共用一份快照，避免保存和命中区更新分别到达。
+#[tauri::command]
+pub fn sync_voice_ball_geometry<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    layout: VoiceBallLayout,
+) -> Result<bool, String> {
+    if window.label() != VOICE_BALL_LABEL {
+        return Err("只有悬浮球可以更新自身布局".to_owned());
+    }
+    let _guard = window_control_lock()
+        .lock()
+        .map_err(|_| "语音窗口控制器不可用")?;
+    refresh_ball_layout(&app, &window)?;
+    let css = CssBall {
+        x: layout.x,
+        y: layout.y,
+        width: layout.width,
+        height: layout.height,
+        viewport_width: layout.viewport_width,
+        viewport_height: layout.viewport_height,
+        right_margin: layout.right_margin,
+        bottom_margin: layout.bottom_margin,
+    };
+    if !ball_layout()
+        .lock()
+        .map_err(|_| "悬浮球布局状态不可用")?
+        .accept(layout.revision, layout.sequence, css)
+        .map_err(str::to_owned)?
+    {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(gtk_window) = window.gtk_window() {
+        refresh_ball_input_region(&app, &gtk_window)?;
+    }
+    log::debug!(
+        "voice_ball.layout revision={} sequence={} css=({},{},{},{}) viewport=({},{})",
+        layout.revision,
+        layout.sequence,
+        layout.x,
+        layout.y,
+        layout.width,
+        layout.height,
+        layout.viewport_width,
+        layout.viewport_height
+    );
+    if layout.persist {
+        let state = app.state::<crate::desktop_integration::DesktopIntegrationState>();
+        let mut preference = state.voice_ball();
+        preference.right_margin = layout.right_margin;
+        preference.bottom_margin = layout.bottom_margin;
+        // 可见位置已经接受，落盘失败也不能让后续显示或重测拉回旧位置。
+        state.update_voice_ball(preference, false)?;
+        state.update_voice_ball(preference, true)?;
+    }
+    Ok(true)
+}
+
+/// 边距继续使用原有 CSS 单位；代次用于拒绝在途的过期布局回报。
 #[tauri::command]
 pub fn get_voice_ball_position<R: Runtime>(
     app: AppHandle<R>,
-) -> Result<(i32, i32), String> {
-    let preference = app.state::<crate::desktop_integration::DesktopIntegrationState>().voice_ball();
-    Ok((preference.right_margin, preference.bottom_margin))
+    window: WebviewWindow<R>,
+) -> Result<serde_json::Value, String> {
+    if window.label() != VOICE_BALL_LABEL {
+        return Err("只有悬浮球可以读取自身布局".to_owned());
+    }
+    let _guard = window_control_lock()
+        .lock()
+        .map_err(|_| "语音窗口控制器不可用")?;
+    refresh_ball_layout(&app, &window)?;
+    let preference = app
+        .state::<crate::desktop_integration::DesktopIntegrationState>()
+        .voice_ball();
+    // 新挂载的前端从序号 1 开始；保留当前位置并开启新的布局代次。
+    ball_layout()
+        .lock()
+        .map_err(|_| "悬浮球布局状态不可用")?
+        .move_to(preference.right_margin, preference.bottom_margin);
+    Ok(ball_position_payload(
+        preference.right_margin,
+        preference.bottom_margin,
+    ))
 }
 
 pub fn restore_ball_preference<R: Runtime>(app: &AppHandle<R>) {
@@ -1286,6 +1843,13 @@ mod tests {
     use super::*;
 
     /// 失焦隐藏必须保留语音会话：只有 Dismiss/Handoff 才 cancel。
+    #[test]
+    fn overlay_revision_rejects_requests_from_before_reopen_or_settings_save() {
+        assert!(validate_overlay_revision(4, 4).is_ok());
+        assert!(validate_overlay_revision(4, 5).is_err());
+        assert!(validate_overlay_revision(4, 6).is_err());
+    }
+
     #[test]
     fn only_non_focus_loss_cancels_the_voice_session() {
         assert!(HideReason::Dismiss != HideReason::FocusLoss);
@@ -1331,64 +1895,182 @@ assert!(HideReason::FocusLoss != HideReason::Dismiss);
         );
     }
 
-    /// 宽限期内的失焦被吞掉，之后的放行；没显示过（0）永不触发。
     #[test]
-    fn focus_grace_suppresses_only_right_after_show() {
-        fn within(shown_at: u64, now: u64) -> bool {
-            shown_at != 0 && now.saturating_sub(shown_at) <= FOCUS_GRACE_MS
-   }
-        assert!(within(1_000, 1_000), "show 同帧的失焦要吞掉");
-        assert!(within(1_000, 1_000 + FOCUS_GRACE_MS), "边界内要吞掉");
-     assert!(!within(1_000, 1_001 + FOCUS_GRACE_MS), "宽限期外要放行");
-           assert!(!within(0, 5_000), "没显示过就不该抑制");
-        // now < shown_at 在单调时钟下不会发生；saturating_sub 让它落到
-      // 「抑制」这一侧（不隐藏），是两者中安全的那个，且不会 panic。
-        assert!(within(5_000, 1_000));
+    fn cancelled_and_busy_captures_do_not_open_the_overlay() {
+        assert!(is_silent_capture_error("cancelled"));
+        assert!(is_silent_capture_error("busy"));
+        assert!(!is_silent_capture_error("failed"));
+    }
+
+    #[test]
+    fn cancelled_selection_leaves_inbox_events_and_overlay_untouched() {
+        let app = tauri::test::mock_app();
+        app.manage(crate::screenshot::commands::ScreenshotInbox::default());
+        for kind in ["cancelled", "busy"] {
+            tauri::async_runtime::block_on(handle_screenshot_capture(
+                app.handle(),
+                Err(crate::screenshot::commands::ScreenshotError {
+                    kind: kind.to_owned(),
+                    message: "无需展示".to_owned(),
+                }),
+                "0:0".to_owned(),
+            ));
+        }
+        let inbox = app.state::<crate::screenshot::commands::ScreenshotInbox>();
+        assert_eq!(inbox.pending_len(), 0);
+        assert!(inbox.failure_kind().is_none());
+        assert!(app.webview_windows().is_empty());
+    }
+
+    #[test]
+    fn invalidated_capture_cleanup_failure_keeps_cleanup_only_retry() {
+        if std::env::var_os("BIBIT_DELETED_CAPTURE_TEST_CHILD").is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "invalidated_capture_cleanup_failure_keeps_cleanup_only_retry",
+                    "--nocapture",
+                ])
+                .env("BIBIT_DELETED_CAPTURE_TEST_CHILD", "1")
+                .env("XDG_RUNTIME_DIR", root.path())
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        struct NoopSink;
+        impl crate::runtime::gateway::RuntimeEventSink for NoopSink {
+            fn emit(
+                &self,
+                _: &crate::runtime::RuntimeEventEnvelope,
+            ) -> Result<(), crate::runtime::RuntimeError> {
+                Ok(())
+            }
+        }
+        for reason in ["disabled", "target_changed", "session_deleted"] {
+            for retry_with_clear in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    root.path().join("desktop-integration.json"),
+                    serde_json::json!({
+                        "resident_enabled": false,
+                        "autostart_enabled": false,
+                        "screenshot": { "enabled": reason != "disabled" },
+                    }).to_string(),
+                ).unwrap();
+                let app = tauri::test::mock_app();
+                app.manage(crate::voice_tool::VoiceSessionState::default());
+                app.manage(
+                    crate::desktop_integration::DesktopIntegrationState::load(root.path()).unwrap(),
+                );
+                let manager = crate::runtime::manager::RuntimeManager::new(
+                    std::sync::Arc::new(NoopSink),
+                    root.path().join("runtime"),
+                )
+                .unwrap();
+                let target_id = tauri::async_runtime::block_on(manager.active_gateway())
+                    .unwrap()
+                    .target_id();
+                app.manage(manager);
+                let coordinator = crate::status_popup::conversation::ConversationCoordinator::default();
+                if reason == "session_deleted" {
+                    coordinator.session_deleted("deleted", Some(&target_id), "test", "epoch");
+                }
+                app.manage(coordinator);
+                app.manage(crate::screenshot::commands::ScreenshotInbox::default());
+                let path = crate::screenshot::capture_root()
+                    .join(reason)
+                    .join("shot.png");
+                // PNG 路径上的目录触发真实删除失败，换回普通文件后重试。
+                std::fs::create_dir_all(&path).unwrap();
+                tauri::async_runtime::block_on(handle_screenshot_capture(
+                    app.handle(),
+                    Ok(crate::screenshot::commands::ScreenshotCapture {
+                        voice_input_revision: None,
+                        id: "late".into(),
+                        path: path.to_string_lossy().into_owned(),
+                        provider: "test".into(),
+                        session_id: Some("deleted".into()),
+                        target_id: if reason == "target_changed" {
+                            format!("old-{target_id}")
+                        } else {
+                            target_id
+                        },
+                    }),
+                    "0:0".to_owned(),
+                ));
+                let inbox = app.state::<crate::screenshot::commands::ScreenshotInbox>();
+                assert_eq!(inbox.pending_len(), 1, "{reason}");
+                assert_eq!(
+                    inbox.failure_kind().as_deref(),
+                    Some(if reason == "target_changed" {
+                        "target_changed"
+                    } else {
+                        "cleanup_failed"
+                    })
+                );
+                if reason != "target_changed" {
+                    assert!(app.webview_windows().is_empty());
+                }
+                // 即使没有 deleted 标记，失效截图也只能清理，不能再导入。
+                let no_deleted_marker =
+                    crate::status_popup::conversation::ConversationCoordinator::default();
+                for _ in 0..2 {
+                    assert!(
+                        inbox.pending_for(&no_deleted_marker).unwrap().is_empty(),
+                        "{reason}"
+                    );
+                    assert_eq!(inbox.pending_len(), 1);
+                }
+                assert!(inbox.clear().is_err());
+                assert_eq!(inbox.pending_len(), 1);
+                assert!(inbox.pending_for(&no_deleted_marker).unwrap().is_empty());
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(&path, b"png").unwrap();
+                if retry_with_clear {
+                    inbox.clear().unwrap();
+                } else {
+                    assert!(inbox.pending_for(&no_deleted_marker).unwrap().is_empty());
+                }
+                assert_eq!(inbox.pending_len(), 0);
+                assert!(!path.exists());
+                assert!(!path.parent().unwrap().exists());
+                assert!(inbox.pending_for(&no_deleted_marker).unwrap().is_empty());
+            }
+        }
     }
 
     /// 浮窗落点：跟着球的偏移走，越界一律夹回可用区。
     #[test]
-    fn overlay_origin_follows_the_ball_and_stays_inside_the_screen() {
-        let usable = (1920, 1080);
-        let ball = ball_origin(usable, 204, 453);
-        assert_eq!(ball, (1620, 531), "球左上角由右下角边距反算");
-
-        // 默认偏移：浮窗右下角贴住球右下角。
-        let offset = (
-            -(VOICE_OVERLAY_WIDTH - VOICE_BALL_SIZE),
-            -(VOICE_OVERLAY_HEIGHT - VOICE_BALL_SIZE),
+    fn overlay_geometry_uses_saved_size_and_fits_small_screens() {
+        let large = bounded_overlay_geometry((1920, 1080), 1800, 1000, 600, 800);
+        assert_eq!(
+            (large.x, large.y, large.width, large.height),
+            (1320, 280, 600, 800)
         );
-        assert_eq!(overlay_origin(usable, ball, offset), (1256, 7));
-
-        // 球挪到左上角：浮窗跟着球走，越出左上角的部分夹回原点。
-        let moved = ball_origin(usable, 1700, 900);
-        assert_eq!(moved, (124, 84));
-        assert_eq!(overlay_origin(usable, moved, offset), (0, 0));
-
-        // 球挪到右下角：浮窗右下角越界，夹回可用区右下角。
-        let corner = ball_origin(usable, 16, 16);
-        assert_eq!(ball_origin(usable, 16, 16), (1808, 968));
-        assert_eq!(overlay_origin(usable, corner, (0, 0)), (1460, 460));
+        let small = bounded_overlay_geometry((240, 320), -50, 500, 420, 600);
+        assert_eq!(
+            (small.x, small.y, small.width, small.height),
+            (0, 0, 240, 320)
+        );
+        assert_eq!((small.usable_width, small.usable_height), (240, 320));
     }
 
-    /// input region 逐行覆盖：过球心的行铺满直径，且任何 margin 下都不越出屏幕。
-    #[cfg(target_os = "linux")]
     #[test]
-    fn ball_input_rows_stay_inside_the_screen() {
-        let (w, h) = (1920, 1080);
-        let radius = VOICE_BALL_SIZE / 2;
-        let rows = ball_input_rows(w, h, 16, 16);
-        assert_eq!(rows.len(), (2 * radius + 1) as usize, "半径内的每一行都要有覆盖");
+    fn overlay_origin_follows_the_ball_with_dynamic_dimensions() {
+        let usable = (1920, 1080);
         assert_eq!(
-            rows.iter().map(|(_, _, width)| *width).max(),
-            Some(2 * radius + 1),
-            "过球心的行要铺满直径"
+            overlay_origin(usable, (1808, 968), (0, 0), (300, 400)),
+            (1620, 680)
         );
-        for margin in [0, 16, 400] {
-            for (x, y, width) in ball_input_rows(w, h, margin, margin) {
-                assert!(y >= 0 && y < h, "行不能跑出屏幕: y={y}");
-                assert!(x >= 0 && x + width <= w, "行不能跑出屏幕: x={x} width={width}");
-            }
-        }
+        assert_eq!(
+            overlay_origin(usable, (1808, 968), (0, 0), (600, 800)),
+            (1320, 280)
+        );
+        assert_eq!(
+            overlay_origin((240, 320), (124, 84), (-364, -524), (420, 600)),
+            (0, 0)
+        );
     }
 }

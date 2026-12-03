@@ -100,6 +100,11 @@ impl StatusPopupController {
                     log::error!("single_instance.voice_listen_failed error={error}");
                 }
             }
+            SingleInstanceAction::CaptureScreenshot => {
+                if let Err(error) = crate::voice_overlay::open_for_screenshot(&app) {
+                    log::error!("single_instance.screenshot_failed error={error}");
+                }
+            }
             SingleInstanceAction::OpenMainWindow => {
                 let callback_app = app.clone();
                 if let Err(error) = app.run_on_main_thread(move || {

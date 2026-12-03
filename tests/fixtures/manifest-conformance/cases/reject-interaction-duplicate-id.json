@@ -1,0 +1,48 @@
+{
+  "name": "reject-interaction-duplicate-id",
+  "expect": "reject",
+  "note": "Interaction ids share the cross-contribution uniqueness pool with pages.",
+  "manifest": {
+    "manifestSchemaVersion": 1,
+    "sdkApiVersion": 1,
+    "id": "conformance",
+    "version": "0.1.0",
+    "owner": "platform-team",
+    "display": {
+      "titleKey": "conformance:title",
+      "fallbackTitle": "Conformance",
+      "iconKey": "feature"
+    },
+    "targets": [
+      "desktop"
+    ],
+    "requiredHostCapabilities": [
+      "host:actions",
+      "service:store"
+    ],
+    "contributions": {
+      "pages": [
+        {
+          "id": "pending-approvals",
+          "path": "",
+          "surfaces": [
+            "main"
+          ]
+        }
+      ],
+      "settings": [],
+      "conversation": [],
+      "interactions": [
+        {
+          "id": "pending-approvals",
+          "serviceId": "store",
+          "listOperationId": "interactions.list",
+          "respondOperationId": "interactions.respond"
+        }
+      ],
+      "locales": [
+        "en"
+      ]
+    }
+  }
+}

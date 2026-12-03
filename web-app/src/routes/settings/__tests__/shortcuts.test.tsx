@@ -80,6 +80,16 @@ vi.mock('@/constants/shortcuts', () => ({
 }))
 
 describe('Shortcuts Settings Route', () => {
+  const defaultScreenshotStatus = {
+    enabled: true,
+    shortcut: 'Super+Shift+S',
+    prtscCompat: false,
+    shortcutRegistered: true,
+    prtscRegistered: false,
+    noticeSeen: false,
+    provider: 'grim-slurp',
+  }
+
   beforeEach(() => {
     vi.clearAllMocks()
     vi.stubGlobal('IS_TAURI', false)
@@ -87,6 +97,7 @@ describe('Shortcuts Settings Route', () => {
       residentEnabled: true,
       globalShortcut: 'Super+B',
       globalShortcutRegistered: true,
+      screenshot: defaultScreenshotStatus,
     })
   })
 
@@ -199,7 +210,7 @@ describe('Shortcuts Settings Route', () => {
     expect(contentArea.length).toBeGreaterThan(0)
   })
 
-  it('loads and saves the desktop global shortcut', async () => {
+  it('saves screenshot settings when the screenshot switch is toggled', async () => {
     const Component = ShortcutsRoute.component as React.ComponentType
     vi.stubGlobal('IS_TAURI', true)
     vi.mocked(invoke)
@@ -207,30 +218,38 @@ describe('Shortcuts Settings Route', () => {
         residentEnabled: true,
         globalShortcut: 'Super+B',
         globalShortcutRegistered: true,
+        screenshot: defaultScreenshotStatus,
       })
       .mockResolvedValueOnce({
         residentEnabled: true,
-        globalShortcut: 'Super+Shift+B',
+        globalShortcut: 'Super+B',
         globalShortcutRegistered: true,
+        screenshot: {
+          ...defaultScreenshotStatus,
+          enabled: false,
+          shortcutRegistered: false,
+        },
       })
     render(<Component />)
 
-    const input = await screen.findByLabelText(
-      'Start Voice Input'
-    )
-    fireEvent.change(input, { target: { value: 'Super+Shift+B' } })
-    fireEvent.click(screen.getByText('Save'))
+    const toggle = await screen.findByRole('switch', {
+      name: 'Ask Bibit with a screenshot',
+    })
+    fireEvent.click(toggle)
 
     await waitFor(() =>
       expect(invoke).toHaveBeenLastCalledWith(
-        'desktop_integration_set_global_shortcut',
-        { shortcut: 'Super+Shift+B' }
+        'desktop_integration_set_screenshot',
+        {
+          enabled: false,
+          shortcut: 'Super+Shift+S',
+          prtscCompat: false,
+        }
       )
     )
-    expect(input).toHaveValue('Super+Shift+B')
   })
 
-  it('restores the active shortcut after registration fails', async () => {
+  it('enables Print Screen as a screenshot shortcut from the screenshot settings', async () => {
     const Component = ShortcutsRoute.component as React.ComponentType
     vi.stubGlobal('IS_TAURI', true)
     vi.mocked(invoke)
@@ -238,16 +257,105 @@ describe('Shortcuts Settings Route', () => {
         residentEnabled: true,
         globalShortcut: 'Super+B',
         globalShortcutRegistered: true,
+        screenshot: defaultScreenshotStatus,
+      })
+      .mockResolvedValueOnce({
+        residentEnabled: true,
+        globalShortcut: 'Super+B',
+        globalShortcutRegistered: true,
+        screenshot: {
+          ...defaultScreenshotStatus,
+          prtscCompat: true,
+          prtscRegistered: true,
+        },
+      })
+    render(<Component />)
+
+    const toggle = await screen.findByRole('switch', { name: 'Use PrtSc for screenshots' })
+    fireEvent.click(toggle)
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenLastCalledWith(
+        'desktop_integration_set_screenshot',
+        {
+          enabled: true,
+          shortcut: 'Super+Shift+S',
+          prtscCompat: true,
+        }
+      )
+    )
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'))
+  })
+
+  it('loads and saves the screenshot shortcut', async () => {
+    const Component = ShortcutsRoute.component as React.ComponentType
+    vi.stubGlobal('IS_TAURI', true)
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({
+        residentEnabled: true,
+        globalShortcut: 'Super+B',
+        globalShortcutRegistered: true,
+        screenshot: defaultScreenshotStatus,
+      })
+      .mockResolvedValueOnce({
+        residentEnabled: true,
+        globalShortcut: 'Super+B',
+        globalShortcutRegistered: true,
+        screenshot: {
+          ...defaultScreenshotStatus,
+          shortcut: 'Super+Shift+D',
+        },
+      })
+    render(<Component />)
+
+    const input = await screen.findByLabelText('Screenshot shortcut')
+    fireEvent.change(input, { target: { value: 'Super+Shift+D' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenLastCalledWith(
+        'desktop_integration_set_screenshot',
+        { enabled: true, shortcut: 'Super+Shift+D', prtscCompat: false }
+      )
+    )
+    expect(input).toHaveValue('Super+Shift+D')
+  })
+
+  it('restores the screenshot shortcut after saving fails', async () => {
+    const Component = ShortcutsRoute.component as React.ComponentType
+    vi.stubGlobal('IS_TAURI', true)
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({
+        residentEnabled: true,
+        globalShortcut: 'Super+B',
+        globalShortcutRegistered: true,
+        screenshot: defaultScreenshotStatus,
       })
       .mockRejectedValueOnce(new Error('conflict'))
     render(<Component />)
 
-    const input = await screen.findByLabelText(
-      'Start Voice Input'
-    )
-    fireEvent.change(input, { target: { value: 'Super+P' } })
-    fireEvent.click(screen.getByText('Save'))
+    const input = await screen.findByLabelText('Screenshot shortcut')
+    fireEvent.change(input, { target: { value: 'Super+Shift+X' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
-    await waitFor(() => expect(input).toHaveValue('Super+B'))
+    await waitFor(() => expect(input).toHaveValue('Super+Shift+S'))
+  })
+
+  it('hides the voice input shortcut while keeping screenshot settings', async () => {
+    const Component = ShortcutsRoute.component as React.ComponentType
+    vi.stubGlobal('IS_TAURI', true)
+    render(<Component />)
+
+    expect(await screen.findByLabelText('Screenshot shortcut')).toBeInTheDocument()
+    expect(screen.getByText('New Chat')).toBeInTheDocument()
+    expect(screen.getByText('Send Message')).toBeInTheDocument()
+    expect(screen.getByText('Search')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Start Voice Input')).not.toBeInTheDocument()
+    expect(screen.queryByText('Start Voice Input')).not.toBeInTheDocument()
+    expect(screen.queryByText('Global')).not.toBeInTheDocument()
+    expect(invoke).not.toHaveBeenCalledWith(
+      'desktop_integration_set_global_shortcut',
+      expect.anything()
+    )
   })
 })

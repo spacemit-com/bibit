@@ -2,7 +2,7 @@
 /**
  * Raise the BiBit release version everywhere it is recorded.
  *
- * Usage: node scripts/bump-version.mjs <major.minor.patch[-beta.N]> [changelog entry]
+ * Usage: node scripts/bump-version.mjs <major.minor.patch[-beta.N|-rc.N]> [changelog entry]
  *        node scripts/bump-version.mjs --check
  *
  * debian/rules runs --check before building, because dpkg-source strips files
@@ -16,15 +16,15 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const [target = '', message = 'Sync version for packaging'] = process.argv.slice(2)
-if (target !== '--check' && !/^\d+\.\d+\.\d+(?:-beta\.\d+)?$/.test(target)) {
+if (target !== '--check' && !/^\d+\.\d+\.\d+(?:-(?:beta|rc)\.(?:0|[1-9]\d*))?$/.test(target)) {
   console.error(
-    'usage: node scripts/bump-version.mjs <major.minor.patch[-beta.N]> [changelog entry]\n' +
+    'usage: node scripts/bump-version.mjs <major.minor.patch[-beta.N|-rc.N]> [changelog entry]\n' +
       '       node scripts/bump-version.mjs --check'
   )
   process.exit(2)
 }
 
-const debianTarget = target.replace('-beta.', '~beta')
+const debianTarget = target.replace(/-(beta|rc)\.(\d+)$/, '~$1$2')
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const carriers = [
@@ -78,7 +78,7 @@ if (!currentVersion) {
 }
 
 if (target === '--check') {
-  const recorded = { 'debian/changelog': currentVersion.replace('~beta', '-beta.') }
+  const recorded = { 'debian/changelog': currentVersion.replace(/~(beta|rc)(\d+)$/, '-$1.$2') }
   for (const carrier of carriers) recorded[carrier.file] = readVersion(carrier)
   const distinct = [...new Set(Object.values(recorded))]
   if (distinct.length > 1) {

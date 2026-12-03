@@ -46,6 +46,14 @@ describe('Feature Manifest conformance cases', () => {
     expect(cases.length).toBeGreaterThanOrEqual(10)
     expect(cases.some((item) => item.expect === 'accept')).toBe(true)
     expect(cases.some((item) => item.expect === 'reject')).toBe(true)
+    // Host interactions are validated on both sides, so the shared set must
+    // exercise at least one accepting and one rejecting interaction case.
+    expect(
+      cases.some((item) => item.name.startsWith('accept-interactions'))
+    ).toBe(true)
+    expect(
+      cases.some((item) => item.name.startsWith('reject-interaction'))
+    ).toBe(true)
   })
 
   it.each(cases)('$name', (conformanceCase) => {

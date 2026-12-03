@@ -18,6 +18,7 @@ import {
   FileMetadata,
 } from '@/lib/fileMetadata'
 import { useModelProvider } from '@/hooks/useModelProvider'
+import { isFileSummaryContent } from '@/lib/file-summary'
 
 interface EditMessageDialogProps {
   message: string
@@ -36,22 +37,28 @@ export function EditMessageDialog({
 }: EditMessageDialogProps) {
   const { t } = useTranslation()
   const [isOpen, setIsOpen] = useState(false)
+  const selectedModel = useModelProvider((state) => state.selectedModel)
+  // 历史消息可能保存了文件总结原始协议；编辑框只允许通用标题，且禁止改写成普通文本。
+  const isFileSummary = isFileSummaryContent(message)
+  const safeMessage = isFileSummary
+    ? t('chat:fileResults.summaryTitle')
+    : message
+  const editDisabled = isFileSummary || (disabled ?? !selectedModel)
   const { files: initialFiles, cleanPrompt: initialCleanPrompt } = useMemo(
-    () => extractFilesFromPrompt(message),
-    [message]
+    () => extractFilesFromPrompt(safeMessage),
+    [safeMessage]
   )
   const [draft, setDraft] = useState(initialCleanPrompt)
   const [keptImages, setKeptImages] = useState<string[]>(imageUrls || [])
   const [keptFiles, setKeptFiles] = useState<FileMetadata[]>(initialFiles)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const selectedModel = useModelProvider((state) => state.selectedModel)
 
   useEffect(() => {
-    const { files, cleanPrompt } = extractFilesFromPrompt(message)
+    const { files, cleanPrompt } = extractFilesFromPrompt(safeMessage)
     setDraft(cleanPrompt)
     setKeptImages(imageUrls || [])
     setKeptFiles(files)
-  }, [message, imageUrls])
+  }, [safeMessage, imageUrls])
 
   useEffect(() => {
     if (isOpen && textareaRef.current) {
@@ -63,6 +70,7 @@ export function EditMessageDialog({
   }, [isOpen])
 
   const handleSave = () => {
+    if (isFileSummary) return
     const hasTextChanged = draft !== initialCleanPrompt
     const hasFilesChanged =
       JSON.stringify(keptFiles) !== JSON.stringify(initialFiles)
@@ -87,7 +95,7 @@ export function EditMessageDialog({
       size="icon-xs"
       role="button"
       tabIndex={0}
-      disabled={disabled ?? !selectedModel}
+      disabled={editDisabled}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
@@ -158,6 +166,7 @@ export function EditMessageDialog({
             dir="auto"
             ref={textareaRef}
             value={draft}
+            readOnly={isFileSummary}
             onChange={(e) => setDraft(e.target.value)}
             className="mt-2 resize-none w-full min-h-24"
             onKeyDown={handleKeyDown}
@@ -172,6 +181,7 @@ export function EditMessageDialog({
             </DialogClose>
             <Button
               disabled={
+                editDisabled ||
                 (draft === initialCleanPrompt &&
                   JSON.stringify(imageUrls || []) ===
                     JSON.stringify(keptImages) &&

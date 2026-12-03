@@ -6,6 +6,44 @@ import { appendFolded, foldSessionEvents } from '../runtime-session-fold'
 const event = (seq: number, type: string, data: Record<string, unknown> = {}, run_id: string | null = 'r1'): SessionEvent =>
   ({ seq, type, data, run_id, time: seq })
 
+describe('现有 Runtime main 的文件检索 Hook', () => {
+  const result = { schema: 'bibit.file-results.v1', ok: true, read_only: true,
+    device_id: 'device', total_count: 1, truncated: false, count_scope: 'service_top_k',
+    entries: [{ path: '/home/bianbu/文字层报告.pdf', name: '文字层报告.pdf', type: 'pdf',
+      size: 647, modified_at: 1792992751, version: '2051:1311069:647:1792992751:1793078325',
+      snippet: 'Synthetic Project Gamma: 4 tasks, budget 2300 CNY.', snippet_source: 'content',
+      score: 1, score_source: 'filesearch.relative_confidence' }] }
+  const hook = { invocation_id: 'intent-hook', plugin_id: 'bianbu.bibit.intent',
+    hook_id: 'bianbu.bibit.intent/bibit-intent.before_run', point: 'before_run', status: 'completed',
+    metadata: { route: 'rule', tool: 'file_search', result } }
+
+  it('真实 Hook 元数据投影为可渲染文件工具，同时保留 Hook 取证', () => {
+    const state = projectSessionEvents([event(1, 'hook/result', hook),
+      event(2, 'assistant/text.delta', { text: '检索结果' }), event(3, 'run/completed', { content: '检索结果' })])
+    expect(state.messages[0].turn!.items[0]).toMatchObject({ kind: 'tool', lane: 'work',
+      name: 'file_search', status: 'completed', result,
+      card: { runId: 'r1', sourceSeqs: [1] } })
+    expect(sessionMessageToUIMessage(state.messages[0]).parts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'data-runtime-tool', data: expect.objectContaining({ name: 'file_search', result }) }),
+    ]))
+    expect(state.hooks[0].result?.seq).toBe(1)
+  })
+
+  it.each([
+    { ...hook, plugin_id: 'other' }, { ...hook, point: 'after_run' }, { ...hook, status: 'failed' },
+    { ...hook, metadata: { ...hook.metadata, result: { ...result, ok: false } } },
+  ])('不把其他 Hook 或失败载荷提升为文件卡片 %#', data => {
+    const state = projectSessionEvents([event(1, 'hook/result', data)])
+    expect(state.messages.flatMap(message => message.turn?.items ?? [])).toEqual([])
+  })
+
+  it('重放同一调用只更新卡片，另一个 Run 保持独立', () => {
+    const state = projectSessionEvents([event(1, 'hook/result', hook), event(2, 'hook/result', hook),
+      event(3, 'hook/result', hook, 'r2')])
+    expect(state.messages.flatMap(message => message.turn?.items ?? [])).toHaveLength(2)
+  })
+})
+
 // 增量路径只在「事件前缀引用不变、新增部分是同 Run 的 delta」时接管；
 // 它必须与全量投影逐字段一致，否则未受影响的消息引用会被错误地留用。
 describe('尾部 delta 增量投影', () => {
@@ -414,7 +452,7 @@ describe('Session 原始事件统一投影', () => {
     expect(diagnostic?.data).not.toHaveProperty('details')
   })
   it('同源的诊断与终态只显示一次', () => {
-    // 板上真实载荷（SpacemiT K3 会话 device-verify-reason，Runtime 先写诊断再写终态，
+    // 板上真实载荷（K3DEB1 会话 device-verify-reason，Runtime 先写诊断再写终态，
     // 两条内容完全相同）。以前会显示两遍同一句话。
     const failure = {
       code: 'skill_unavailable',
@@ -500,6 +538,28 @@ describe('Session 原始事件统一投影', () => {
     expect(sessionResourceUrl('https://evil.test/image', 'http://device:9899/')).toBeUndefined()
     expect(sessionResourceUrl('javascript:alert(1)', 'http://device:9899/')).toBeUndefined()
   })
+  it('用 Runtime 附件的 preview_url 预览并按 file_type 归类', () => {
+    const state = projectSessionEvents([
+      event(0, 'user/message', {
+        message_id: 'u', content: '看图',
+        attachments: [{ file_path: 'attachments/a.png', file_name: 'a.png', file_type: 'image', preview_url: '/api/v1/files/a' }],
+      }, null),
+    ])
+    expect(sessionMessageToUIMessage(state.messages[0], 'http://device:9899/api/v1/').parts).toEqual([
+      { type: 'text', text: '看图' },
+      { type: 'file', url: 'http://device:9899/api/v1/files/a', mediaType: 'image/', filename: 'a.png' },
+    ])
+  })
+  it('用执行事件补齐暂存消息的附件预览', () => {
+    const attachment = { file_path: 'attachments/a.png', file_name: 'a.png', file_type: 'image' }
+    const state = projectSessionEvents([
+      event(0, 'agent/inbox/spliced', { message: { message_id: 'u', content: '看图', attachments: [attachment] } }, null),
+      event(1, 'user/message', { message_id: 'u', content: '看图', attachments: [{ ...attachment, preview_url: '/api/v1/files/a' }] }),
+    ])
+    expect(sessionMessageToUIMessage(state.messages[0], 'http://device:9899/api/v1/').parts).toContainEqual(
+      { type: 'file', url: 'http://device:9899/api/v1/files/a', mediaType: 'image/', filename: 'a.png' },
+    )
+  })
   it('合并 inbox 与 user/message，保留交错片段，不重复终态正文', () => {
     const events = [
       event(0, 'agent/inbox/spliced', { message: { message_id: 'm1', content: '你好' } }, null),
@@ -536,6 +596,23 @@ describe('Session 原始事件统一投影', () => {
     expect(state.trajectory.some(e => e.run_id === 'title')).toBe(false)
     expect(state.inputs.m2.skillIds).toEqual(['s1'])
     expect(state.inputs.m2.runId).toBe('r2')
+  })
+
+  it.each([
+    [undefined, ['drawio']],
+    [['outer-skill'], ['outer-skill']],
+    [[], []],
+  ])('无 inbox 时从实际请求恢复技能，外层字段优先：%j', (outer, expected) => {
+    const state = projectSessionEvents([
+      event(2, 'user/message', {
+        message_id: 'cold-history', content: '只读介绍图表技能',
+        ...(outer !== undefined ? { skill_ids: outer } : {}),
+        request: { prompt: '只读介绍图表技能', skill_ids: ['drawio'],
+          input_messages: [{ content: '只读介绍图表技能', skill_ids: ['drawio'] }] },
+      }),
+    ])
+    expect(state.inputs['cold-history'].skillIds).toEqual(expected)
+    expect(state.messages[0].content).toBe('只读介绍图表技能')
   })
 
   it('审批解决保留历史，终态使未决审批失效，message.end 分隔片段', () => {

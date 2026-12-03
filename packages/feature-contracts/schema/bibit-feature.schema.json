@@ -183,6 +183,27 @@
         "order": { "type": "integer", "minimum": -10000, "maximum": 10000 }
       }
     },
+    "interactionOperation": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.[A-Za-z0-9._-]*$"
+    },
+    "interactionContribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "serviceId",
+        "listOperationId",
+        "respondOperationId"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "serviceId": { "$ref": "#/$defs/id" },
+        "listOperationId": { "$ref": "#/$defs/interactionOperation" },
+        "respondOperationId": { "$ref": "#/$defs/interactionOperation" }
+      }
+    },
     "contributions": {
       "type": "object",
       "additionalProperties": false,
@@ -199,6 +220,11 @@
         "conversation": {
           "type": "array",
           "items": { "$ref": "#/$defs/conversationContribution" }
+        },
+        "interactions": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/interactionContribution" }
         },
         "locales": {
           "type": "array",

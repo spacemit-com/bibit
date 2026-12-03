@@ -124,13 +124,17 @@ describe('SettingsMenu', () => {
         { id: 'b', group: 'privacy', order: 2, title: 'Rules', path: '/b', iconKey: 'security' },
         { id: 'hidden', title: 'Hidden', path: '/hidden', iconKey: 'feature' },
         { id: 'a', group: 'features', order: 1, title: 'Memory', path: '/a', iconKey: 'memory' },
-        { id: 'integration', group: 'integrations', order: 1, title: 'Store', path: '/integration', iconKey: 'store' },
+        { id: 'integration', group: 'features', order: 1, title: 'Store', path: '/integration', iconKey: 'store' },
         { id: 'unicode', group: 'features', order: 1, title: 'ä', path: '/unicode', iconKey: 'feature' },
         { id: 'ascii', group: 'features', order: 1, title: 'z', path: '/ascii', iconKey: 'feature' },
       ])
     const grouped = groupFeatureSettingsNavigation(merged)
-    expect(grouped.features.map((item) => item.id)).toEqual(['a', 'ascii', 'unicode'])
-    expect(grouped.integrations.map((item) => item.id)).toEqual(['integration'])
+    expect(grouped.features.map((item) => item.id)).toEqual([
+      'a',
+      'ascii',
+      'integration',
+      'unicode',
+    ])
     expect(grouped.privacy.map((item) => item.id)).toEqual(['b'])
   })
 
@@ -173,12 +177,20 @@ describe('SettingsMenu', () => {
         featureSettingsItems={[
           { id: 'memory', group: 'features', title: 'Memory', path: '/memory', iconKey: 'memory' },
           { id: 'store', group: 'integrations', title: 'Store', path: '/store', iconKey: 'store' },
+          { id: 'store-explicit', group: 'features', title: 'Store explicit', path: '/store-2', iconKey: 'store' },
           { id: 'rules', group: 'privacy', title: 'Rules', path: '/rules', iconKey: 'security' },
         ]}
       />
     )
-    expect(within(screen.getByTestId('feature-settings-navigation')).getByText('Memory')).toBeInTheDocument()
-    expect(within(screen.getByTestId('integration-settings-navigation')).getByText('Store')).toBeInTheDocument()
+    const featuresSection = screen.getByTestId('feature-settings-navigation')
+    expect(within(featuresSection).getByText('Memory')).toBeInTheDocument()
+    // `integrations` is no longer a host bucket; a plugin declaring it stays
+    // reachable because unknown groups fall back to the Features section.
+    expect(within(featuresSection).getByText('Store')).toBeInTheDocument()
+    expect(within(featuresSection).getByText('Store explicit')).toBeInTheDocument()
+    expect(
+      screen.queryByTestId('integration-settings-navigation')
+    ).not.toBeInTheDocument()
     expect(within(screen.getByTestId('feature-settings-privacy')).getByText('Rules')).toBeInTheDocument()
   })
   it('renders management and monitoring with the same static title style as Features', () => {
@@ -231,12 +243,13 @@ describe('SettingsMenu', () => {
     expect(screen.getByText('common:extensions')).toBeInTheDocument()
   })
 
-  it('renders an empty integrations section', () => {
+  it('does not render an integrations section', () => {
     render(<SettingsMenu />)
-    // Non-core entries (mcp-servers, claude_code) are hidden from navigation.
     expect(
-      screen.getByTestId('integration-settings-navigation')
-    ).toBeInTheDocument()
+      screen.queryByTestId('integration-settings-navigation')
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText('common:integrations')).not.toBeInTheDocument()
+    // Non-core entries (mcp-servers, claude_code) are hidden from navigation.
     expect(screen.queryByText('common:mcp-servers')).not.toBeInTheDocument()
     expect(screen.queryByText('common:claude_code')).not.toBeInTheDocument()
   })

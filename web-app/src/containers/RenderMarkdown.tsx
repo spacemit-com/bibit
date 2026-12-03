@@ -1,6 +1,6 @@
 
 import { Components, ExtraProps } from 'react-markdown'
-import { memo, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, memo, startTransition, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import remend from '@janhq/remend'
 import {
   cn,
@@ -31,6 +31,8 @@ import { MermaidError } from '@/components/MermaidError'
 import { CitationLink } from '@/components/CitationLink'
 import { WebCitationChip } from '@/components/WebCitationChip'
 import { MarkdownTable } from '@/components/MarkdownTable'
+import { GeneratedFilePathLink } from '@/components/GeneratedFilesCard'
+import { generatedLocalPath } from '@/lib/generated-files'
 import { transformOutsideCode } from '@/lib/markdown-code'
 
 const WEB_CITE_MARKER = /\[\[cite:\s*([^\]\s]+?)\s*\]\]/g
@@ -58,6 +60,8 @@ interface MarkdownProps {
   isUser?: boolean
   isStreaming?: boolean
   messageId?: string
+  /** Trusted Runtime feed URL for local file actions. */
+  resourceBaseUrl?: string
   isAnimating?: boolean
   /** Treat single newlines as hard line breaks (used for reasoning text). */
   softBreaks?: boolean
@@ -72,8 +76,65 @@ const REMARK_PLUGINS = [remarkGfm, remarkMath, disableIndentedCodeBlockPlugin]
 // thought keeps its line structure instead of collapsing into one block.
 // Hoisted alongside REMARK_PLUGINS so Streamdown's shallow prop compare holds.
 const REMARK_PLUGINS_SOFT_BREAKS = [...REMARK_PLUGINS, remarkBreaks]
-const REHYPE_PLUGINS = [rehypeKatex, defaultRehypePlugins.harden]
-const STREAMING_REHYPE_PLUGINS = [defaultRehypePlugins.harden]
+const LOCAL_FILE_LINK_PREFIX = '#bibit-local-file:'
+const LocalFileBaseContext = createContext<string | undefined>(undefined)
+const BARE_FILE_URI = /(?<![^\s（(])file:\/\/(?:localhost)?\/[^\s<>"'`，。；、！？）)\]]+/giu
+const SKIP_FILE_LINK_TAGS = new Set(['pre', 'code', 'blockquote', 'math', 'svg'])
+
+type LinkTreeNode = {
+  type?: string
+  tagName?: string
+  value?: string
+  properties?: Record<string, unknown>
+  children?: LinkTreeNode[]
+}
+
+const toFileFragment = (url: string) => {
+  const path = generatedLocalPath(url)
+  return path ? `${LOCAL_FILE_LINK_PREFIX}${encodeURIComponent(path)}` : undefined
+}
+
+// Keep harden's file: URL ban. Valid local paths become inert fragments, which
+// the Anchor override handles with a click-only native reveal action.
+const rewriteLocalFileLinks = () => (tree: LinkTreeNode) => {
+  const visit = (node: LinkTreeNode, excluded = false) => {
+    const skip = excluded || SKIP_FILE_LINK_TAGS.has(node.tagName ?? '')
+    if (node.tagName === 'a') {
+      const href = node.properties?.href
+      if (typeof href === 'string' && href.startsWith(LOCAL_FILE_LINK_PREFIX)) {
+        // Never interpret an internal fragment supplied by the message itself.
+        node.tagName = 'span'
+        delete node.properties?.href
+      } else if (!skip && typeof href === 'string' && /^file:/i.test(href)) {
+        const fragment = toFileFragment(href)
+        if (fragment) node.properties = { ...node.properties, href: fragment }
+      }
+      return
+    }
+    if (!node.children) return
+    node.children = node.children.flatMap(child => {
+      if (skip || child.type !== 'text' || !child.value || !/file:\/\//i.test(child.value)) {
+        visit(child, skip)
+        return [child]
+      }
+      const parts: LinkTreeNode[] = []
+      let start = 0
+      for (const { 0: url, index } of child.value.matchAll(BARE_FILE_URI)) {
+        const fragment = toFileFragment(url)
+        if (!fragment) continue
+        if (index > start) parts.push({ type: 'text', value: child.value.slice(start, index) })
+        parts.push({ type: 'element', tagName: 'a', properties: { href: fragment }, children: [{ type: 'text', value: url }] })
+        start = index + url.length
+      }
+      if (!start) return [child]
+      if (start < child.value.length) parts.push({ type: 'text', value: child.value.slice(start) })
+      return parts
+    })
+  }
+  visit(tree)
+}
+const REHYPE_PLUGINS = [rehypeKatex, rewriteLocalFileLinks, defaultRehypePlugins.harden]
+const STREAMING_REHYPE_PLUGINS = [rewriteLocalFileLinks, defaultRehypePlugins.harden]
 // mermaid (~500 KB) is pulled in statically by @streamdown/mermaid. A static
 // import here makes it a dependency of every route, so Rollup hoists it into
 // the route chunk the first paint parses. It loads after mount instead.
@@ -239,6 +300,7 @@ function RenderMarkdownComponent({
   isUser,
   components,
   messageId,
+  resourceBaseUrl,
   isAnimating,
   isStreaming,
   softBreaks,
@@ -248,7 +310,7 @@ function RenderMarkdownComponent({
   )
 
   // Coalesce rapid streamed updates and bound active-block parsing. This does not feed a
-  // `useDeferredValue`: on SpacemiT K3 that second layer starved under a continuous
+  // `useDeferredValue`: on K3DEB1 that second layer starved under a continuous
   // delta stream and let a whole answer land in only two or three commits, which
   // is exactly the "chunky" streaming this file is trying to avoid. The throttle
   // always converges (trailing edge), and the non-streaming path uses content
@@ -276,6 +338,19 @@ function RenderMarkdownComponent({
       props: React.AnchorHTMLAttributes<HTMLAnchorElement>
     ) => {
       const { href, children, className: aClass } = props
+      if (typeof href === 'string' && href.startsWith(LOCAL_FILE_LINK_PREFIX)) {
+        try {
+          const path = decodeURIComponent(href.slice(LOCAL_FILE_LINK_PREFIX.length))
+          if (path.startsWith('/') && generatedLocalPath(path) === path) {
+            return (
+              <LocalFileLink key={path} path={path}>
+                {children}
+              </LocalFileLink>
+            )
+          }
+        } catch { /* Invalid internal fragment stays non-actionable text. */ }
+        return <span>{children}</span>
+      }
       if (typeof href === 'string' && href.startsWith('#cite-')) {
         return (
           <CitationLink href={href} className={aClass}>
@@ -313,42 +388,55 @@ function RenderMarkdownComponent({
         className
       )}
     >
-      {segments
-        ? segments.map((seg, i) =>
-            seg.type === 'html' ? (
-              <HtmlArtifact key={i} code={seg.content} />
-            ) : seg.type === 'svg' ? (
-              <HtmlArtifact
-                key={i}
-                code={seg.content}
-                allowScripts={false}
-                language="xml"
-              />
-            ) : (
-              <StreamdownView
-                key={i}
-                content={seg.content}
-                isStreaming={isStreaming}
-                isAnimating={isAnimating}
-                messageId={messageId}
-                className={className}
-                components={mergedComponents}
-                softBreaks={softBreaks}
-              />
+      <LocalFileBaseContext.Provider
+        value={!isUser && !softBreaks && !isStreaming ? resourceBaseUrl : undefined}
+      >
+        {segments
+          ? segments.map((seg, i) =>
+              seg.type === 'html' ? (
+                <HtmlArtifact key={i} code={seg.content} />
+              ) : seg.type === 'svg' ? (
+                <HtmlArtifact
+                  key={i}
+                  code={seg.content}
+                  allowScripts={false}
+                  language="xml"
+                />
+              ) : (
+                <StreamdownView
+                  key={i}
+                  content={seg.content}
+                  isStreaming={isStreaming}
+                  isAnimating={isAnimating}
+                  messageId={messageId}
+                  className={className}
+                  components={mergedComponents}
+                  softBreaks={softBreaks}
+                />
+              )
             )
-          )
-        : (
-          <StreamdownView
-            content={effectiveContent}
-            isStreaming={isStreaming}
-            isAnimating={isAnimating}
-            messageId={messageId}
-            className={className}
-            softBreaks={softBreaks}
-            components={mergedComponents}
-          />
-        )}
+          : (
+            <StreamdownView
+              content={effectiveContent}
+              isStreaming={isStreaming}
+              isAnimating={isAnimating}
+              messageId={messageId}
+              className={className}
+              softBreaks={softBreaks}
+              components={mergedComponents}
+            />
+          )}
+      </LocalFileBaseContext.Provider>
     </div>
+  )
+}
+
+function LocalFileLink({ path, children }: { path: string; children: React.ReactNode }) {
+  const resourceBaseUrl = useContext(LocalFileBaseContext)
+  return (
+    <GeneratedFilePathLink path={path} resourceBaseUrl={resourceBaseUrl}>
+      {children}
+    </GeneratedFilePathLink>
   )
 }
 

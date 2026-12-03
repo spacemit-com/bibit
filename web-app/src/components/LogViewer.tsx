@@ -7,7 +7,7 @@ const SERVER_LOG_TARGET = 'app_lib::core::server::proxy'
 const LOG_EVENT_NAME = 'log://log'
 
 export function LogViewer() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [logs, setLogs] = useState<LogEntry[]>([])
   const logsContainerRef = useRef<HTMLDivElement>(null)
   const serviceHub = useServiceHub()
@@ -73,7 +73,7 @@ export function LogViewer() {
     // Format timestamp to be more readable
     const formatTimestamp = (timestamp: string | number) => {
       const date = new Date(timestamp)
-      return date.toLocaleTimeString('en-US', {
+      return date.toLocaleTimeString(i18n.language || 'en', {
         hour12: false,
         timeZone: 'UTC',
         hour: '2-digit',

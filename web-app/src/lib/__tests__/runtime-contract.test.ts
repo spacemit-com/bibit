@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import i18n from '@/i18n/setup'
 import {
   RUNTIME_EVENT_NAME,
   RUNTIME_ID,
@@ -554,10 +555,10 @@ describe('formatRuntimeCommandError', () => {
         message: 'Hermes is not installed',
         recoverable: true,
       })
-    ).toBe('hermes_not_found: Hermes is not installed')
+    ).toBe('Hermes is not installed.')
   })
 
-  it('preserves unavailable Skill code and identifiers', () => {
+  it('maps a missing Skill to actionable localized text', () => {
     expect(
       formatRuntimeCommandError({
         code: 'skill_unavailable',
@@ -565,7 +566,7 @@ describe('formatRuntimeCommandError', () => {
         recoverable: false,
         details: { skill_ids: ['vendor.review/code-review'] },
       })
-    ).toBe('skill_unavailable: Skill is unavailable')
+    ).toBe('A skill selected for this run is no longer available. Reselect it in the session.')
   })
 
   it.each([
@@ -586,14 +587,36 @@ describe('formatRuntimeCommandError', () => {
 })
 
 describe('describeRuntimeCommandError', () => {
-  it('drops the machine code prefix from a RuntimeError', () => {
+  it('shows a localized summary instead of the source message', () => {
+    expect(
+      describeRuntimeCommandError({
+        code: 'controller_busy',
+        message: 'The BiBit CLI is using the workbench.',
+        recoverable: true,
+      })
+    ).toBe('Another client is using this workspace. Try again when it finishes.')
+  })
+
+  // The structured error stays intact while the summary follows the UI locale.
+  it('localizes a structured error in both supported languages', () => {
+    i18n.changeLanguage('en')
     expect(
       describeRuntimeCommandError({
         code: 'controller_busy',
         message: 'Bibit 命令行正在使用工作台。',
         recoverable: true,
       })
-    ).toBe('Bibit 命令行正在使用工作台。')
+    ).toBe('Another client is using this workspace. Try again when it finishes.')
+
+    i18n.changeLanguage('zh-CN')
+    expect(
+      describeRuntimeCommandError({
+        code: 'controller_busy',
+        message: 'Bibit 命令行正在使用工作台。',
+        recoverable: true,
+      })
+    ).toBe('其他客户端正在使用此工作台，请在它完成后重试。')
+    i18n.changeLanguage('en')
   })
 
   it('keeps plain and native messages untouched', () => {

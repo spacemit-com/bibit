@@ -2,6 +2,7 @@ import {
   Loader2,
   MoreHorizontal,
   Pencil,
+  Pin,
   ShieldAlert,
   Trash2,
 } from 'lucide-react'
@@ -36,6 +37,7 @@ import { Link, useParams } from '@tanstack/react-router'
 import { RenameThreadDialog, DeleteThreadDialog } from '@/containers/dialogs'
 import { cn } from '@/lib/utils'
 import { useConversationAttentionStore } from '@/features/conversation/conversationAttentionStore'
+import { byPinnedThenUpdated } from '@/lib/session-pin'
 
 function PendingApprovalBadge({ count }: { count: number }) {
   const { t } = useTranslation()
@@ -65,6 +67,9 @@ const ThreadItem = memo(
   }) => {
     const deleteThread = useThreads((state) => state.deleteThread)
     const renameThread = useThreads((state) => state.renameThread)
+    const togglePin = useThreads((state) => state.togglePin)
+    // 置顶是本地偏好（NAV-02），列表顺序与这个标记都由 lib/session-pin 持久化。
+    const pinned = useThreads((state) => Boolean(state.pinned[thread.id]))
     const { t } = useTranslation()
     const [renameOpen, setRenameOpen] = useState(false)
     const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -75,7 +80,7 @@ const ThreadItem = memo(
     // 运行时接管会话时消息来自会话事件流，侧栏不该再去拉一遍权威历史。
     // 只看 sessionEvents 不够：store 的初值先声明了 durableSessions 却没带
     // sessionEvents，启动瞬间就会给列表里每个会话各发一次全量历史请求
-    // （SpacemiT K3 实测 21 个会话并发拉取含 45179 事件的会话，把 webview 主线程卡住）。
+    // （K3DEB1 实测 21 个会话并发拉取含 45179 事件的会话，把 webview 主线程卡住）。
     const durableSessions = useRuntimeStore(
       (state) => state.capabilities.durableSessions
     )
@@ -150,6 +155,14 @@ const ThreadItem = memo(
               {isActive && (
                 <Loader2 className="size-3 shrink-0 animate-spin text-muted-foreground" />
               )}
+              {pinned && (
+                <Pin
+                  data-testid="thread-pin-marker"
+                  role="img"
+                  className="size-3 shrink-0 text-muted-foreground"
+                  aria-label={t('common:pinned')}
+                />
+              )}
               <span className={cn("block truncate", isSelected && "font-medium")} title={thread.title || t('common:newThread')}>{thread.title || t('common:newThread')}</span>
               <PendingApprovalBadge count={pendingApprovalCount} />
                 {status && <span role="status" className="shrink-0 text-[10px] text-muted-foreground">{status}</span>}
@@ -173,6 +186,10 @@ const ThreadItem = memo(
             <DropdownMenuItem onSelect={() => setRenameOpen(true)}>
               <Pencil className="size-4" />
               <span>{t('common:rename')}</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => togglePin(thread.id)}>
+              <Pin className="size-4" />
+              <span>{pinned ? t('common:unpin') : t('common:pin')}</span>
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem
@@ -250,11 +267,14 @@ function ThreadList({ threads }: ThreadListProps) {
     return () => { disposed = true; unlisten?.() }
   }, [sessionEvents, epoch, serviceHub])
 
+  const pinned = useThreads((state) => state.pinned)
   const sortedThreads = useMemo(() => {
-    return threads.filter(thread => !sessionEvents || (activeTarget && thread.metadata?.targetId === activeTarget)).sort((a, b) => {
-      return (b.updated || 0) - (a.updated || 0)
-    })
-  }, [threads, sessionEvents, activeTarget])
+    return threads
+      .filter(thread => !sessionEvents || (activeTarget && thread.metadata?.targetId === activeTarget))
+      // 置顶优先，组内仍按最近更新——口径在 lib/session-pin，三处会话列表共用。
+      // 依赖 pinned 本身（toggle 时换新对象）才会重排。
+      .sort(byPinnedThenUpdated(pinned))
+  }, [threads, sessionEvents, activeTarget, pinned])
 
   return (
     <>

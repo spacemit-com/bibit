@@ -313,7 +313,7 @@ export const TokenCounter = memo(function TokenCounter({
                 modelProps.totalSlots > 1 && (
                   <span className="flex items-center gap-1">
                     <IconStack2 className="size-3" />
-                    {modelProps.totalSlots} slots
+                    {t('common:slots', { count: modelProps.totalSlots })}
                   </span>
                 )}
               {tokenData.modalities?.vision && (

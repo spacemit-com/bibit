@@ -1,0 +1,4 @@
+/* Streamdown 2.1 has one controls.code switch for both download and copy. */
+.markdown [data-streamdown='code-block-download-button'] {
+  display: none;
+}

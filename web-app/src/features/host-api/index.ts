@@ -207,7 +207,15 @@ export const createDefaultFeatureHostApi: FeatureHostApiFactory = (
     )
   }
   if (hostActions) {
-    hostCapabilities['host:actions'] = createHostActionsApi(hostActions)
+    // 来源 Feature 只能来自可信 manifest：即使调用方在 context 里塞了别的
+    // featureId/版本/实例，也在这里被覆盖。`feature.open` 因此只能打开自己的、
+    // 且仍是当前实例的贡献。
+    hostCapabilities['host:actions'] = createHostActionsApi({
+      ...hostActions,
+      featureId: manifest.id,
+      pluginVersion: manifest.version,
+      featureInstanceToken,
+    })
   }
   return createFeatureHostApi({
     manifest,
@@ -221,3 +229,12 @@ export { createFeatureHostApi } from './createFeatureHostApi'
 export { createExternalServiceApi } from './externalService'
 export { createFileTransferApi } from './fileTransfer'
 export { createServiceJobsApi } from './serviceJobs'
+export {
+  openFeatureContribution,
+  validateFeatureContributionTarget,
+  validateFeatureOpenInput,
+  type FeatureContributionSearchV1,
+  type FeatureOpenContext,
+  type OpenFeatureContributionOptions,
+  type ValidatedFeatureContributionTargetV1,
+} from './featureNavigation'

@@ -2,6 +2,10 @@ pub mod bianbu_http;
 #[cfg(feature = "desktop")]
 pub mod cli;
 #[cfg(feature = "desktop")]
+pub mod cli_doctor;
+#[cfg(feature = "desktop")]
+pub mod cli_style;
+#[cfg(feature = "desktop")]
 pub mod commands;
 pub mod contract;
 pub mod controller;

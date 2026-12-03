@@ -7,13 +7,14 @@ import type {
   UIMessage,
   UIMessageChunk,
 } from 'ai'
-import { buildRuntimePrompt, type KnowledgeContext } from '@/lib/knowledge-retrieval'
+import i18n from '@/i18n/setup'
 import { extractLatestUserMessage } from '@/lib/demo-runtime'
 import { InlineThinkSplitter } from '@/lib/inline-think-splitter'
 import {
   RUNTIME_EVENT_NAME,
   RUNTIME_SESSION_ID,
   formatRuntimeCommandError,
+  runtimeErrorSummary,
   parseRunStartResult,
   parseRuntimeEventEnvelope,
   parseRuntimeSnapshot,
@@ -21,6 +22,7 @@ import {
   runtimeDataPartType,
   type RuntimeEventEnvelope,
   type RuntimeCapabilities,
+  type RuntimeDiagnosticData,
   type RuntimePermissionData,
   type RuntimeSession,
   type RuntimeToolData,
@@ -42,15 +44,43 @@ function mergeUpdate(previous: unknown, next: unknown): unknown {
 }
 
 function protocolError(error: unknown): string {
-  const detail = error instanceof Error ? error.message : String(error)
-  return `acp_protocol_error: ${detail}`
+  console.warn('Runtime protocol error:', error)
+  return runtimeErrorSummary('acp_protocol_error')
 }
 
-function runSnapshotError(error: unknown): string {
-  const value = error as { code?: unknown; message?: unknown } | undefined
-  return typeof value?.code === 'string' && typeof value.message === 'string'
-    ? `${value.code}: ${value.message}`
-    : 'run_failed: Runtime Run failed'
+/**
+ * Runtime 已经把失败原因结构化了（code / message / details），界面也有专门的诊断
+ * 组件（RuntimeEventPart 的 `data-runtime-diagnostic`）。所以 Runtime 报的一轮失败
+ * 一律投影成诊断卡并正常收尾，不再发 AI SDK 的 error chunk：那条路会给消息盖上
+ * 「生成失败」横幅，把 Runtime 给的原因压成副标题，用户记住的只剩一句泛化文案。
+ *
+ * `recoverable` 不映射成 `retryable`：它在 Runtime 里默认就是 true，不表示「不做
+ * 任何改动直接重试就能成功」。
+ */
+function failureDiagnostic(error: unknown): RuntimeDiagnosticData {
+  const value = (typeof error === 'object' && error !== null ? error : {}) as {
+    code?: unknown
+    message?: unknown
+    details?: unknown
+  }
+  const code = typeof value.code === 'string' && value.code ? value.code : undefined
+  const details =
+    typeof value.details === 'object' && value.details !== null && !Array.isArray(value.details)
+      ? (value.details as Record<string, unknown>)
+      : undefined
+  // 没有原文就退回 code（界面层会查文案），两者都没有才留 run_failed 兜底。
+  const message =
+    typeof value.message === 'string' && value.message
+      ? value.message
+      : typeof error === 'string' && error
+        ? error
+        : code ?? 'run_failed'
+  return {
+    level: 'warning',
+    message,
+    ...(code ? { code } : {}),
+    ...(details && Object.keys(details).length ? { details } : {}),
+  }
 }
 
 export function shouldCancelRuntimeOnStreamClose(durableSessions: boolean) {
@@ -80,7 +110,7 @@ function currentDurableSessions() {
  */
 // Halved window: still merges deltas that arrive back-to-back in one batch,
 // but the first text of a burst shows sooner. Measured against 250ms and a
-// 50ms probe on the SpacemiT K3 board — 50ms sits below the ~66ms mean spacing of
+// 50ms probe on the K3DEB1 board — 50ms sits below the ~66ms mean spacing of
 // the ~15 ACP chunks/s this fork sees, which collapses back to the
 // uncoalesced path the coalescer exists to avoid.
 const STREAM_COALESCE_MS = 100
@@ -419,7 +449,7 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
         reportCancelFailure = (error) => {
           finishOnce({
             type: 'error',
-            errorText: `runtime_run_cancel failed: ${formatRuntimeCommandError(error)}`,
+            errorText: `${i18n.t('chat:runtimeRunCancelFailed')}: ${formatRuntimeCommandError(error)}`,
           })
         }
 
@@ -594,10 +624,13 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
               finishOnce({ type: 'abort', reason: event.reason ?? '已取消' })
               return
             case 'run_failed':
-              finishOnce({
-                type: 'error',
-                errorText: `${event.error.code}: ${event.error.message}`,
+              // 失败原因归 Runtime 诊断卡（见 failureDiagnostic），本轮正常收尾。
+              controller.enqueue({
+                type: runtimeDataPartType.diagnostic,
+                id: envelope.eventId,
+                data: failureDiagnostic(event.error),
               })
+              finishOnce({ type: 'finish', finishReason: 'stop' })
               return
             case 'runtime_status_changed':
             case 'connection_status_changed':
@@ -632,7 +665,7 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
           runtimeId = snapshot.runtimeId
           runtimeEpoch = snapshot.runtimeEpoch
           if (snapshot.status !== 'ready' || !runtimeEpoch) {
-            throw new Error('Runtime is not ready')
+            throw new Error(i18n.t('chat:runtimeNotReady'))
           }
           runtimeReady = true
 
@@ -645,7 +678,7 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
             session.sessionId !== options.chatId ||
             session.runtimeEpoch !== runtimeEpoch
           ) {
-            throw new Error('Runtime session does not match the active runtime')
+            throw new Error(i18n.t('chat:runtimeSessionMismatch'))
           }
 
           runStartIssued = true
@@ -654,7 +687,7 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
               request: {
                 sessionId: options.chatId,
                 userMessageId: userMessage.id,
-                prompt: buildRuntimePrompt(userMessage.prompt, userMessage.knowledgeContext as KnowledgeContext | undefined),
+                prompt: userMessage.knowledgeContext?.question ?? userMessage.prompt,
               },
             })
           )
@@ -734,9 +767,11 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
             messageMetadata: { runtime: runtimeId, runtimeEpoch },
           })
           controller.enqueue({
-            type: 'error',
-            errorText: runSnapshotError(run.error),
+            type: runtimeDataPartType.diagnostic,
+            id: `${runId}:run_failed`,
+            data: failureDiagnostic(run.error),
           })
+          controller.enqueue({ type: 'finish', finishReason: 'stop' })
           controller.close()
         },
       })
@@ -901,7 +936,7 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
               return
             case 'tool_updated': {
               const current = tools.get(event.toolCallId)
-              if (!current) return fail(new Error('tool update without start'))
+              if (!current) return fail(new Error(i18n.t('chat:runtimeToolUpdateWithoutStart')))
               emitTool({
                 ...current,
                 update: mergeUpdate(current.update, event.update),
@@ -910,7 +945,7 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
             }
             case 'tool_completed': {
               const current = tools.get(event.toolCallId)
-              if (!current) return fail(new Error('tool completion without start'))
+              if (!current) return fail(new Error(i18n.t('chat:runtimeToolCompletionWithoutStart')))
               emitTool({
                 ...current,
                 status: event.error ? 'failed' : 'completed',
@@ -932,7 +967,7 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
               return
             case 'permission_resolved': {
               const current = permissions.get(event.requestId)
-              if (!current) return fail(new Error('permission resolution without request'))
+              if (!current) return fail(new Error(i18n.t('chat:runtimePermissionResolutionWithoutRequest')))
               emitPermission({
                 ...current,
                 status: 'resolved',
@@ -954,10 +989,12 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
               finish({ type: 'abort', reason: event.reason ?? '已取消' })
               return
             case 'run_failed':
-              finish({
-                type: 'error',
-                errorText: `${event.error.code}: ${event.error.message}`,
+              controller.enqueue({
+                type: runtimeDataPartType.diagnostic,
+                id: envelope.eventId,
+                data: failureDiagnostic(event.error),
               })
+              finish({ type: 'finish', finishReason: 'stop' })
           }
         }
 
@@ -985,16 +1022,18 @@ export class RuntimeChatTransport implements ChatTransport<UIMessage> {
           )
           const attachedRun = attached.latestRun
           if (!attachedRun || attachedRun.id !== runId) {
-            fail(new Error('attached Runtime Run changed during reconnect'))
+            fail(new Error(i18n.t('chat:runtimeRunChangedDuringReconnect')))
           } else if (attachedRun.status === 'completed') {
             finish({ type: 'finish', finishReason: 'stop' })
           } else if (attachedRun.status === 'cancelled') {
             finish({ type: 'abort', reason: '已取消' })
           } else if (attachedRun.status === 'failed') {
-            finish({
-              type: 'error',
-              errorText: runSnapshotError(attachedRun.error),
+            controller.enqueue({
+              type: runtimeDataPartType.diagnostic,
+              id: `${runId}:run_failed`,
+              data: failureDiagnostic(attachedRun.error),
             })
+            finish({ type: 'finish', finishReason: 'stop' })
           }
         } catch (error) {
           fail(error)

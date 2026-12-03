@@ -452,4 +452,22 @@ describe('uiMessageHasMeaningfulContent', () => {
       }],
     })).toBe(true)
   })
+
+  it('keeps a diagnostic-only Runtime failure turn persistable', () => {
+    expect(uiMessageHasMeaningfulContent({
+      parts: [{
+        type: 'data-runtime-diagnostic',
+        data: { level: 'warning', code: 'provider_timeout', message: '模型服务超时' },
+      }],
+    })).toBe(true)
+  })
+
+  it('does not persist malformed or empty Runtime diagnostics', () => {
+    expect(uiMessageHasMeaningfulContent({
+      parts: [{ type: 'data-runtime-diagnostic', data: { level: 'warning', message: ' ' } }],
+    })).toBe(false)
+    expect(uiMessageHasMeaningfulContent({
+      parts: [{ type: 'data-runtime-diagnostic', data: { level: 'error', message: 'boom' } }],
+    })).toBe(false)
+  })
 })

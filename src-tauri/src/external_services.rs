@@ -781,7 +781,76 @@ fn sanitize_provider_error(error: &JsonRpcError) -> &'static str {
     }
 }
 
+/// Poll only the local HTTP Memory adapter, without starting a provider or
+/// accepting an operation, endpoint, or parameters from the webview.
+pub(crate) async fn memory_model_status(data_root: &Path) -> Result<Value, String> {
+    let registry = load_registry(data_root).map_err(|_| "Memory 服务连接配置无效")?;
+    let connection = registry
+        .services
+        .get("memory")
+        .ok_or("未配置 Memory 服务")?;
+    let ProviderTransport::Http { base_url, auth_ref } = &connection.transport else {
+        return Err("Memory 状态需要本机 HTTP 适配器".into());
+    };
+    let local = match base_url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if !local {
+        return Err("Memory 状态需要本机 HTTP 适配器".into());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "HTTP 客户端不可用")?;
+    let request = ExternalServiceGatewayRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        service_id: "memory".into(),
+        operation_id: "system.model_status".into(),
+        params: serde_json::json!({}),
+        timeout_ms: connection.request_timeout_ms.min(2_000),
+    };
+    let bytes = serde_json::to_vec(&request).map_err(|_| "Memory 状态请求无效")?;
+    let response = forward_http_with_client(
+        &client,
+        base_url,
+        auth_ref.as_ref(),
+        request.timeout_ms,
+        &request,
+        bytes,
+        &CancellationToken::new(),
+    )
+    .await;
+    response
+        .result
+        .ok_or_else(|| "Memory 状态接口暂不可用".into())
+}
+
 async fn forward_http(
+    base_url: &Url,
+    auth_ref: Option<&String>,
+    timeout_ms: u64,
+    request: &ExternalServiceGatewayRequest,
+    request_bytes: Vec<u8>,
+    cancellation: &CancellationToken,
+) -> ExternalServiceGatewayResponse {
+    forward_http_with_client(
+        HTTP_CLIENT.get_or_init(reqwest::Client::new),
+        base_url,
+        auth_ref,
+        timeout_ms,
+        request,
+        request_bytes,
+        cancellation,
+    )
+    .await
+}
+
+async fn forward_http_with_client(
+    client: &reqwest::Client,
     base_url: &Url,
     auth_ref: Option<&String>,
     timeout_ms: u64,
@@ -796,7 +865,6 @@ async fn forward_http(
         Ok(endpoint) => endpoint,
         Err(_) => return gateway_error(&request.request_id, "incompatible"),
     };
-    let client = HTTP_CLIENT.get_or_init(reqwest::Client::new);
     let mut outgoing = client
         .post(endpoint)
         .timeout(Duration::from_millis(timeout_ms))

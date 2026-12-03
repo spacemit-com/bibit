@@ -67,14 +67,20 @@ function Index() {
             'mx-auto w-full md:w-4/5 xl:w-4/6 -mt-20',
           )}
         >
-          <div className={cn('text-center mb-4')}>
-            <h1
-              className={cn(
-                'text-2xl mt-2 font-studio font-medium',
-              )}
-            >
-              {t('chat:description')}
+          <div className="mb-6 flex flex-col items-center text-center">
+            <img
+              src="images/bibit-logo.png"
+              alt=""
+              width={72}
+              height={72}
+              className="mb-4 size-18 shrink-0 object-contain"
+            />
+            <h1 className="text-2xl font-studio font-medium leading-snug text-balance">
+              {t('chat:welcome')}
             </h1>
+            <p className="mt-2 text-sm leading-relaxed text-muted-foreground text-pretty">
+              {t('chat:description')}
+            </p>
           </div>
           <div className="flex-1 shrink-0">
             <ChatInput

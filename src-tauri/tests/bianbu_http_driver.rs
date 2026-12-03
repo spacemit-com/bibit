@@ -2,7 +2,6 @@ use app_lib::runtime::bianbu_http::BianbuHttpDriver;
 use app_lib::runtime::driver::{DriverEvent, DriverPromptRequest, RuntimeDriver};
 use app_lib::runtime::RuntimeConnectionStatus;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -33,6 +32,7 @@ async fn lost_submit_receipt_returns_an_unknown_error_instead_of_hanging() {
             content: "hello".into(),
             skill_ids: vec![],
             attachments: vec![],
+            request_kind: None,
         }),
     )
     .await
@@ -44,6 +44,79 @@ async fn lost_submit_receipt_returns_an_unknown_error_instead_of_hanging() {
         "transport failure must not look like a definite HTTP rejection"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn plain_marker_is_an_ordinary_message_without_capability_probe_or_long_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (request_line, body) = read_request(&mut stream).await;
+        assert!(request_line.starts_with("POST /api/v1/sessions/session-1/prompt "));
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["content"], "BIBIT_FILE_SUMMARY_V1\n{}");
+        assert!(payload.get("request_kind").is_none());
+        respond(&mut stream, "application/json",
+            r#"{"data":{"accepted":true,"message_id":"plain-1","status":"claimed","run_id":"run-1"}}"#).await;
+        assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    });
+    let driver = BianbuHttpDriver::new(&format!("http://{address}/api/v1")).unwrap();
+    driver.session_submit(app_lib::runtime::SessionSubmitRequest {
+        target_id: driver.target_id(),
+        session_id: "session-1".into(),
+        message_id: "plain-1".into(),
+        content: "BIBIT_FILE_SUMMARY_V1\n{}".into(),
+        skill_ids: vec![],
+        attachments: vec![],
+        request_kind: None,
+    }).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn file_summary_uses_main_runtime_prompt_without_candidate_only_fields() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (request_line, body) = read_request(&mut stream).await;
+        assert!(request_line.starts_with("POST /api/v1/sessions/session-1/prompt "));
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["content"], "BIBIT_FILE_SUMMARY_V1\n{}");
+        assert!(payload.get("request_kind").is_none());
+        respond(&mut stream, "application/json", r#"{"data":{"accepted":true,"message_id":"summary-1","status":"claimed","run_id":"run-1"}}"#).await;
+    });
+    let driver = BianbuHttpDriver::new(&format!("http://{address}/api/v1")).unwrap();
+    let result = driver.session_submit(app_lib::runtime::SessionSubmitRequest {
+        target_id: driver.target_id(), session_id: "session-1".into(), message_id: "summary-1".into(),
+        content: "BIBIT_FILE_SUMMARY_V1\n{}".into(), skill_ids: vec![], attachments: vec![],
+        request_kind: Some(app_lib::runtime::FileRequestKind::FileSummary),
+    }).await;
+    assert!(result.is_ok());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn file_summary_does_not_follow_submit_redirects() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (request_line, _) = read_request(&mut stream).await;
+        assert!(request_line.starts_with("POST /api/v1/sessions/session-1/prompt "));
+        stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /capture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        drop(stream);
+        assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    });
+    let driver = BianbuHttpDriver::new(&format!("http://{address}/api/v1")).unwrap();
+    let result = driver.session_submit(app_lib::runtime::SessionSubmitRequest {
+        target_id: driver.target_id(), session_id: "session-1".into(), message_id: "summary-1".into(),
+        content: "BIBIT_FILE_SUMMARY_V1\n{}".into(), skill_ids: vec![], attachments: vec![],
+        request_kind: Some(app_lib::runtime::FileRequestKind::FileSummary),
+    }).await;
+    assert!(result.is_err());
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -77,6 +150,7 @@ async fn submit_skill_unavailable_preserves_backend_code_and_skill_ids() {
             content: "hello".into(),
             skill_ids: vec!["vendor.review/code-review".into()],
             attachments: vec![],
+            request_kind: None,
         })
         .await
         .unwrap_err();
@@ -183,47 +257,60 @@ async fn run_failed_skill_unavailable_preserves_backend_details() {
 }
 
 #[tokio::test]
-async fn attachment_upload_and_delete_use_session_owned_routes() {
+async fn attachment_upload_uses_the_session_owned_route() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let previews = vec![
+        "/api/v1/sessions/session-a/attachments/aaaa.txt".to_owned(),
+        format!("http://{address}/api/v1/sessions/session-a/attachments/aaaa.txt"),
+        "https://external.invalid/a.png".to_owned(),
+        "file:///etc/passwd".to_owned(),
+        "data:image/png;base64,AAAA".to_owned(),
+        format!("http://user:password@{address}/a.png"),
+        "http://[".to_owned(),
+    ];
+    let count = previews.len();
     let server = tokio::spawn(async move {
-        let (mut upload, _) = listener.accept().await.unwrap();
-        let (request_line, body) = read_request(&mut upload).await;
-        assert!(request_line.starts_with("POST /api/v1/sessions/session-a/attachments "));
-        let multipart = String::from_utf8_lossy(&body);
-        assert!(multipart.contains("filename=\"brief.txt\""));
-        assert!(multipart.contains("ATTACHMENT_DRIVER_OK"));
-        respond(
-            &mut upload,
-            "application/json",
-            r#"{"data":{"resource_id":"resource-a","name":"brief.txt","size":20,"mime_type":"text/plain","url":"/api/v1/sessions/session-a/attachments/resource-a"}}"#,
-        )
-        .await;
-
-        let (mut delete, _) = listener.accept().await.unwrap();
-        let (request_line, _) = read_request(&mut delete).await;
-        assert!(
-            request_line.starts_with("DELETE /api/v1/sessions/session-a/attachments/resource-a ")
-        );
-        respond_status(&mut delete, "204 No Content", "text/plain", "").await;
+        for (index, preview) in previews.into_iter().enumerate() {
+            let (mut upload, _) = listener.accept().await.unwrap();
+            let (request_line, body) = read_request(&mut upload).await;
+            assert!(request_line.starts_with("POST /api/v1/sessions/session-a/attachments "));
+            let multipart = String::from_utf8_lossy(&body);
+            let name = if index == 0 { "brief.txt" } else { "brief.bin" };
+            assert!(multipart.contains(&format!("filename=\"{name}\"")));
+            if index > 0 {
+                assert!(multipart.contains("application/octet-stream"));
+            }
+            assert!(multipart.contains("ATTACHMENT_DRIVER_OK"));
+            respond(&mut upload, "application/json", &json!({"data": {
+                "file_path": "attachments/aaaa.txt", "file_name": "brief.txt",
+                "file_type": "file", "preview_url": preview,
+            }}).to_string()).await;
+        }
     });
     let directory = std::env::temp_dir().join(format!("bibit-attachment-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir(&directory).await.unwrap();
-    let source = directory.join("brief.txt");
+    let source = directory.join("brief.bin");
     tokio::fs::write(&source, b"ATTACHMENT_DRIVER_OK")
         .await
         .unwrap();
     let driver = BianbuHttpDriver::new(&format!("http://{address}/api/v1")).unwrap();
 
-    let uploaded = driver
-        .session_attachment_upload("session-a", &source, "brief.txt")
-        .await
-        .unwrap();
-    assert_eq!(uploaded.resource_id, "resource-a");
-    driver
-        .session_attachment_delete("session-a", &uploaded.resource_id)
-        .await
-        .unwrap();
+    for index in 0..count {
+        let uploaded = driver
+            .session_attachment_upload("session-a", &source, if index == 0 { "brief.txt" } else { "brief.bin" })
+            .await
+            .unwrap();
+        assert_eq!(uploaded.file_path, "attachments/aaaa.txt");
+        assert_eq!(uploaded.file_type, "file");
+        if index < 2 {
+            assert_eq!(uploaded.preview_url.as_deref(),
+                Some(format!("http://{address}/api/v1/sessions/session-a/attachments/aaaa.txt").as_str()));
+        } else {
+            assert!(uploaded.preview_url.is_none());
+        }
+        driver.session_attachment_delete("session-a", &uploaded.file_path).await.unwrap();
+    }
 
     tokio::fs::remove_dir_all(directory).await.unwrap();
     server.await.unwrap();

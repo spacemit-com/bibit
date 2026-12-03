@@ -1,8 +1,12 @@
+import { LocalizedOperationError } from './operation-failure'
 import type { RuntimeTurnV2 } from './messages'
 import type { PermissionExpiredReason, RuntimeDiagnosticData, RuntimeToolData, RuntimePermissionData } from './runtime-contract'
 import type { UIMessage } from 'ai'
 import { safeDetails } from './runtime-safe-details'
+import { parseFileResults } from './file-results'
+import { collectGeneratedFiles } from './generated-files'
 import i18n from '@/i18n/setup'
+import { isTextInUiLanguage } from './text-language'
 
 export type SessionFeedIdentity = Pick<RuntimePermissionData, 'targetId' | 'runtimeId' | 'runtimeEpoch' | 'sessionId'>
 
@@ -149,7 +153,7 @@ export function sessionApprovalToPermission(approval: SessionApproval, identity?
   }
 }
 
-export class SessionHistoryDependencyError extends Error {}
+export class SessionHistoryDependencyError extends LocalizedOperationError {}
 
 /** 上一次投影及其输入：纯尾部 delta 批次据此增量更新，其余情况一律全量重投影。 */
 export type SessionProjectionBaseline = {
@@ -347,7 +351,7 @@ export function projectSessionEvents(
   for (const event of events) {
     if (!Number.isSafeInteger(event.seq) || event.seq < 0 || !event.type || !event.data || Array.isArray(event.data)) {
       // 不变量违规，但错误会经 session.error 显示给用户，仍需按界面语言给出。
-      throw new Error(i18n.t('chat:eventFormatInvalid'))
+      throw new LocalizedOperationError('chat:eventFormatInvalid')
     }
     bySeq.set(event.seq, event)
   }
@@ -366,7 +370,7 @@ export function projectSessionEvents(
     let id = selected.get(null)
     while (id) {
       const message = messages.get(id)
-      if (!message || seen.has(id)) throw new Error(i18n.t('chat:historyBranchInvalid'))
+      if (!message || seen.has(id)) throw new LocalizedOperationError('chat:historyBranchInvalid')
       seen.add(id)
       active.push(message)
       id = selected.get(id)
@@ -455,8 +459,8 @@ export function projectSessionEvents(
     if (event.type === 'conversation/changed') {
       const id = text(data.message_id)
       const target = messages.get(id)
-      if (!target) throw new SessionHistoryDependencyError(i18n.t('chat:historyMissingTargetMessage'))
-      if (target.role === 'system') throw new Error(i18n.t('chat:historyTargetInvalid'))
+      if (!target) throw new SessionHistoryDependencyError('chat:historyMissingTargetMessage')
+      if (target.role === 'system') throw new LocalizedOperationError('chat:historyTargetInvalid')
       if (data.action === 'edit') {
         const message: SessionMessage = { id: `history:${text(data.operation_id)}`, parentId: target.parentId,
           seq: event.seq, createdAt: event.time, role: target.role, content: text(data.content),
@@ -482,10 +486,10 @@ export function projectSessionEvents(
         if (data.action === 'continue') continuationTargets.set(text(data.operation_id), id)
         let parent = data.action === 'continue' ? target : messages.get(target.parentId ?? '')
         while (parent && data.action === 'regenerate' && parent.role !== 'user') parent = messages.get(parent.parentId ?? '')
-        if (!parent) throw new SessionHistoryDependencyError(i18n.t('chat:historyMissingParentQuestion'))
+        if (!parent) throw new SessionHistoryDependencyError('chat:historyMissingParentQuestion')
         select(parent.id)
         selected.set(parent.id, null)
-      } else throw new Error(i18n.t('chat:historyActionInvalid'))
+      } else throw new LocalizedOperationError('chat:historyActionInvalid')
       result.messages = path()
       continue
     }
@@ -496,17 +500,34 @@ export function projectSessionEvents(
       if (event.type === 'hook/invoked') hook.invoked = event
       else hook.result = event
       hooks.set(key, hook)
+      const metadata = record(data.metadata)
+      const files = event.type === 'hook/result' && data.plugin_id === 'bianbu.bibit.intent'
+        && data.point === 'before_run' && data.status === 'completed' && metadata.tool === 'file_search'
+        ? parseFileResults(metadata.result) : undefined
+      if (files) {
+        const previous = tools.get(key)
+        if (previous) previous.result = files
+        else {
+          const tool = { kind: 'tool' as const, lane: 'work' as const,
+            card: { kind: 'tool' as const, runId, id, sourceSeqs: [event.seq] },
+            toolCallId: id, name: 'file_search', status: 'completed' as const, result: files }
+          assistant(event, runId).turn!.items.push(tool)
+          tools.set(key, tool)
+        }
+        closedPart.add(runId)
+      }
     }
     if (event.type === 'agent/inbox/spliced' || event.type === 'user/message') {
       const input = event.type === 'user/message' ? data : record(data.message)
       const historyOperationId = text(record(record(input.request).metadata).history_operation_id)
-      if (historyOperationId && !operationIds.has(historyOperationId)) throw new SessionHistoryDependencyError(i18n.t('chat:historyMissingOperation'))
+      if (historyOperationId && !operationIds.has(historyOperationId)) throw new SessionHistoryDependencyError('chat:historyMissingOperation')
       const id = text(input.message_id) || (runId ? `${runId}:initial` : '')
       if (!id) continue
       const previous = result.inputs[id]
+      const skillIds = input.skill_ids ?? record(input.request).skill_ids
       result.inputs[id] = {
         messageId: id, content: text(input.content),
-        skillIds: input.skill_ids ? array(input.skill_ids).map(text).filter(Boolean) : previous?.skillIds ?? [],
+        skillIds: skillIds ? array(skillIds).map(text).filter(Boolean) : previous?.skillIds ?? [],
         status: event.type === 'user/message' ? 'executing' : previous?.status ?? 'staged',
         ...(runId ? { runId } : previous?.runId ? { runId: previous.runId } : {}),
       }
@@ -521,6 +542,7 @@ export function projectSessionEvents(
         message.runId = runId
         message.status = 'completed'
         message.content = text(input.content)
+        if (Array.isArray(input.attachments)) message.attachments = input.attachments
         if (runId) {
           const current = assistants.get(runId)
           if (current) current.status = 'completed'
@@ -700,8 +722,10 @@ export function projectSessionEvents(
         const failure = record(data.error)
         tool.status = 'failed'
         // Runtime 的 error 可能是对象也可能是纯文本（见终态诊断的两种形状）。
-        tool.error = text(failure.message) || text(data.error) || text(record(failure.details).reason)
-          || (event.type === 'run/cancelled' ? 'Run cancelled' : 'Run ended before tool completion')
+        // 跨语言原文不进界面（见 isTextInUiLanguage）：退回 details.reason 或本地化兜底。
+        const failureText = (value: string) => (isTextInUiLanguage(value) ? value : '')
+        tool.error = failureText(text(failure.message)) || failureText(text(data.error)) || failureText(text(record(failure.details).reason))
+          || i18n.t(event.type === 'run/cancelled' ? 'trace:toolStatus.runCancelled' : 'trace:toolStatus.runEndedBeforeCompletion')
       }
       terminalRuns.add(runId)
       closedPart.add(runId)
@@ -747,10 +771,13 @@ export function sessionMessageToUIMessage(message: SessionMessage, resourceBaseU
   }) ?? [{ type: 'text', text: message.content }]
   for (const value of [...message.attachments, ...message.artifacts]) {
     const artifact = record(value)
-    const url = sessionResourceUrl(text(artifact.url) || text(artifact.path) || text(record(artifact.image_url).url), resourceBaseUrl)
+    const url = sessionResourceUrl(text(artifact.url) || text(artifact.path) || text(artifact.preview_url) || text(record(artifact.image_url).url), resourceBaseUrl)
     if (!url) continue
-    const mediaType = text(artifact.media_type) || text(artifact.mime_type) || text(artifact.mimeType) || 'application/octet-stream'
-    parts.push({ type: 'file', url, mediaType, filename: text(artifact.name) || undefined })
+    const kind = text(artifact.file_type) || text(artifact.fileType)
+    const mediaType = text(artifact.media_type) || text(artifact.mime_type) || text(artifact.mimeType)
+      // Runtime 附件只给模型侧类型（image/video/file），没有具体 MIME；按前缀归类即可渲染。
+      || (kind === 'image' || kind === 'video' ? `${kind}/` : 'application/octet-stream')
+    parts.push({ type: 'file', url, mediaType, filename: text(artifact.name) || text(artifact.file_name) || undefined })
   }
   if (message.role === 'assistant' && ['failed', 'cancelled'].includes(message.status)) {
     const failure = record(message.error)
@@ -781,6 +808,7 @@ export function sessionMessageToUIMessage(message: SessionMessage, resourceBaseU
     conversationCards: message.turn?.items.map(item => item.card),
     ...(identity ? { conversationCardScope: { targetId: identity.targetId, runtimeId: identity.runtimeId, sessionId: identity.sessionId } } : {}),
     runtime: 'bianbu', runId: message.runId, runStatus: message.status,
+    generatedFiles: collectGeneratedFiles(message, resourceBaseUrl), resourceBaseUrl,
     createdAt: new Date(message.createdAt * (message.createdAt < 1e12 ? 1000 : 1)),
     stopped: message.status === 'cancelled', usage: normalizeRuntimeUsage(message.usage),
     compression: message.compression, progress: message.progress,

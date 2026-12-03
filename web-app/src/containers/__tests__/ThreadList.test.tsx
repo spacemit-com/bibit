@@ -1,7 +1,7 @@
 import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
-const sessionHarness = vi.hoisted(() => ({ enabled: false, durable: false, listeners: [] as Array<(event: { payload: unknown }) => void>, fetch: vi.fn(), messages: vi.fn(async () => [] as any[]), setThreads: vi.fn() }))
+const sessionHarness = vi.hoisted(() => ({ enabled: false, durable: false, listeners: [] as Array<(event: { payload: unknown }) => void>, fetch: vi.fn(), messages: vi.fn(async () => [] as any[]), setThreads: vi.fn(), pinned: {} as Record<string, boolean> }))
 vi.mock('@/stores/runtime-store', () => ({ useRuntimeStore: (select: any) => select({ capabilities: { sessionEvents: sessionHarness.enabled, durableSessions: sessionHarness.durable }, runtimeEpoch: 'e' }) }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => ({ targetId: 'target-a' })) }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async (_name, handler) => { sessionHarness.listeners.push(handler); return vi.fn() }) }))
@@ -24,6 +24,8 @@ vi.mock('@/hooks/useThreads', () => ({
       deleteThread: vi.fn(),
       renameThread: vi.fn(),
       updateThread: vi.fn(),
+      togglePin: vi.fn(),
+      pinned: sessionHarness.pinned,
     }), { getState: () => ({ setThreads: sessionHarness.setThreads }) }),
 }))
 
@@ -79,6 +81,8 @@ const flushEffects = () => act(() => Promise.resolve())
 describe('ThreadList — long-URL overflow guard (#7959)', () => {
   beforeEach(() => {
     useConversationAttentionStore.getState().resetForTests()
+    sessionHarness.enabled = false
+    sessionHarness.pinned = {}
   })
 
   it('allows deleting a former Jan welcome thread without the removed setup flag', async () => {
@@ -91,7 +95,7 @@ describe('ThreadList — long-URL overflow guard (#7959)', () => {
     expect(screen.getByRole('dialog')).toHaveTextContent('Confirm deletion')
   })
 
-  it('offers only rename and delete in the session menu', async () => {
+  it('offers rename, pin and delete in the session menu', async () => {
     render(<ThreadList threads={[makeThread({ title: 'What is Jan?' })]} />)
     await flushEffects()
 
@@ -100,7 +104,28 @@ describe('ThreadList — long-URL overflow guard (#7959)', () => {
       .map((el) => el.textContent?.trim())
       .filter((label): label is string => Boolean(label) && label !== 'More')
 
-    expect(labels).toEqual(['Rename', 'Delete'])
+    expect(labels).toEqual(['Rename', 'Pin to top', 'Delete'])
+  })
+
+  it('把置顶会话排到最前并标记，未置顶的仍按最近更新排序（BIT-NAV-02）', async () => {
+    sessionHarness.pinned = { older: true }
+    const { container } = render(
+      <ThreadList
+        threads={[
+          makeThread({ id: 'newest', title: 'Newest', updated: 300 }),
+          makeThread({ id: 'older', title: 'Older', updated: 100 }),
+          makeThread({ id: 'middle', title: 'Middle', updated: 200 }),
+        ]}
+      />
+    )
+    await flushEffects()
+
+    // 用渲染顺序断言：置顶的那条先出现，其余仍按 updated 倒序。
+    const titles = Array.from(container.querySelectorAll('a'))
+      .map((el) => el.textContent?.trim())
+    expect(titles).toEqual(['Older', 'Newest', 'Middle'])
+    // 置顶不能靠位置暗示：行里要有可见标记，用户才知道为什么它排在最前。
+    expect(screen.getAllByTestId('thread-pin-marker')).toHaveLength(1)
   })
 
   it('shows the pending approval count on the affected conversation only', async () => {

@@ -81,6 +81,27 @@ describe('VoiceStatusBridge', () => {
     expect(useVoiceStatusStore.getState().offline).toBe(false)
   })
 
+  it('ignores request-scoped audio list broadcasts from other clients', async () => {
+    h.invoke.mockRejectedValueOnce(new Error('offline'))
+    render(<VoiceStatusBridge />)
+    await waitFor(() => expect(h.emitEvent).toBeDefined())
+
+    useVoiceStatusStore.setState({ audioSources: [{ name: 'current', description: '' }] })
+    await act(async () =>
+      h.emitEvent?.({
+        payload: {
+          event: 'audio_sources',
+          request_id: 'other-client',
+          sources: [{ name: 'other', description: 'Other client' }],
+        },
+      })
+    )
+
+    expect(useVoiceStatusStore.getState().audioSources).toEqual([
+      { name: 'current', description: '' },
+    ])
+  })
+
   it('re-probes whenever the overlay is opened again', async () => {
     h.invoke.mockResolvedValueOnce(readyStatus)
     render(<VoiceStatusBridge />)

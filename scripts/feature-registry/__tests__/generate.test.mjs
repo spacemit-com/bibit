@@ -312,6 +312,113 @@ describe('Feature Registry generator', () => {
     })
   })
 
+  test('validates host interaction semantics', async (t) => {
+    const configureInteractions = async (rootDir, mutate = () => {}) => {
+      const manifestPath = resolve(rootDir, 'modules/store/bibit.feature.json')
+      const manifest = await readJson(manifestPath)
+      manifest.requiredHostCapabilities = ['host:actions', 'service:store']
+      manifest.contributions.interactions = [
+        {
+          id: 'pending-approvals',
+          serviceId: 'store',
+          listOperationId: 'interactions.list',
+          respondOperationId: 'interactions.respond',
+        },
+      ]
+      mutate(manifest)
+      await writeJson(manifestPath, manifest)
+      await writeJson(resolve(rootDir, 'config/feature-capability-grants.json'), {
+        version: 1,
+        features: { store: ['host:actions', 'service:store'] },
+      })
+    }
+
+    await t.test('accepts a declared and granted interaction', async () => {
+      const rootDir = await createRepository()
+      await configureInteractions(rootDir)
+      await assert.doesNotReject(generate(rootDir))
+    })
+
+    await t.test('rejects an interaction id that collides with a page id', async () => {
+      const rootDir = await createRepository()
+      await configureInteractions(rootDir, (manifest) => {
+        manifest.contributions.interactions[0].id = 'home'
+      })
+      await assert.rejects(generate(rootDir), /duplicate contribution id.*home/)
+    })
+
+    await t.test('rejects a missing host:actions capability', async () => {
+      const rootDir = await createRepository()
+      await configureInteractions(rootDir, (manifest) => {
+        manifest.requiredHostCapabilities = ['service:store']
+      })
+      await assert.rejects(
+        generate(rootDir),
+        /interaction pending-approvals requires host:actions and service:store/
+      )
+    })
+
+    await t.test('rejects a missing service capability', async () => {
+      const rootDir = await createRepository()
+      await configureInteractions(rootDir, (manifest) => {
+        manifest.requiredHostCapabilities = ['host:actions']
+      })
+      await assert.rejects(
+        generate(rootDir),
+        /interaction pending-approvals requires host:actions and service:store/
+      )
+    })
+
+    await t.test('rejects interaction capabilities that are not granted', async () => {
+      const rootDir = await createRepository()
+      await configureInteractions(rootDir)
+      await writeJson(resolve(rootDir, 'config/feature-capability-grants.json'), {
+        version: 1,
+        features: { store: ['host:actions'] },
+      })
+      await assert.rejects(
+        generate(rootDir),
+        /not granted required capability service:store/
+      )
+    })
+
+    await t.test('rejects list and respond operations that are the same alias', async () => {
+      const rootDir = await createRepository()
+      await configureInteractions(rootDir, (manifest) => {
+        manifest.contributions.interactions[0].respondOperationId =
+          'interactions.list.v1'
+      })
+      await assert.rejects(
+        generate(rootDir),
+        /interaction pending-approvals reuses its list operation for respond/
+      )
+    })
+
+    await t.test('rejects an invalid interaction operation at the schema boundary', async () => {
+      const rootDir = await createRepository()
+      await configureInteractions(rootDir, (manifest) => {
+        manifest.contributions.interactions[0].listOperationId = 'interactions/list'
+      })
+      await assert.rejects(generate(rootDir), /schema validation failed/)
+    })
+
+    await t.test('rejects more than eight interactions at the schema boundary', async () => {
+      const rootDir = await createRepository()
+      await configureInteractions(rootDir, (manifest) => {
+        manifest.contributions.interactions = Array.from(
+          { length: 9 },
+          (_unused, index) => ({
+            id: `interaction-${index}`,
+            serviceId: 'store',
+            listOperationId: `interactions.list${index}`,
+            respondOperationId: `interactions.respond${index}`,
+          })
+        )
+      })
+      await assert.rejects(generate(rootDir), /schema validation failed/)
+    })
+  })
+
   test('rejects duplicate and prefix-overlapping final URLs', async (t) => {
     await t.test('duplicate URL', async () => {
       const rootDir = await createRepository()

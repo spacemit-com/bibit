@@ -7,7 +7,6 @@ export const FEATURE_PAGE_NAVIGATION_GROUPS = [
 export const FEATURE_SETTINGS_NAVIGATION_GROUPS = [
   'core',
   'features',
-  'integrations',
   'privacy',
 ] as const
 

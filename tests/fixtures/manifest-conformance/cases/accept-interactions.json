@@ -1,0 +1,40 @@
+{
+  "name": "accept-interactions",
+  "expect": "accept",
+  "note": "Declares a host interaction channel on a service it also requests.",
+  "manifest": {
+    "manifestSchemaVersion": 1,
+    "sdkApiVersion": 1,
+    "id": "conformance",
+    "version": "0.1.0",
+    "owner": "platform-team",
+    "display": {
+      "titleKey": "conformance:title",
+      "fallbackTitle": "Conformance",
+      "iconKey": "feature"
+    },
+    "targets": [
+      "desktop"
+    ],
+    "requiredHostCapabilities": [
+      "host:actions",
+      "service:store"
+    ],
+    "contributions": {
+      "pages": [],
+      "settings": [],
+      "conversation": [],
+      "interactions": [
+        {
+          "id": "pending-approvals",
+          "serviceId": "store",
+          "listOperationId": "interactions.list",
+          "respondOperationId": "interactions.respond"
+        }
+      ],
+      "locales": [
+        "en"
+      ]
+    }
+  }
+}

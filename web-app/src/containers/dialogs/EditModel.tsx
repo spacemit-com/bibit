@@ -165,10 +165,9 @@ export const DialogEditModel = ({
     return null
   }
 
-  // Handle dialog close - reset to original values if not saved
+  // Reset on opening so unsaved changes remain visible during the exit animation.
   const handleDialogChange = (open: boolean) => {
-    if (!open && hasUnsavedChanges()) {
-      // Reset to original values when closing without saving
+    if (open && hasUnsavedChanges()) {
       setDisplayName(originalDisplayName)
       setCapabilities(originalCapabilities)
     }

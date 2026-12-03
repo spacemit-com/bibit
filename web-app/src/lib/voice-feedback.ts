@@ -48,9 +48,29 @@ const CODE_FEEDBACK: Record<string, CodeFeedback> = {
     messageKey: 'chat:voiceAsrDisabled',
     retryable: false,
   },
+  GATEWAY_ASR_UNAVAILABLE: {
+    tone: 'error',
+    messageKey: 'settings:general.voiceGatewayUnavailable',
+    retryable: true,
+  },
+  GATEWAY_ASR_FAILED: {
+    tone: 'error',
+    messageKey: 'settings:general.voiceGatewayUnavailable',
+    retryable: true,
+  },
+  ASR_MANAGED_BY_GATEWAY: {
+    tone: 'error',
+    messageKey: 'settings:general.asrModelDesc',
+    retryable: false,
+  },
   ASR_NOT_LOADED: {
     tone: 'error',
     messageKey: 'chat:voiceModelNotReady',
+    retryable: true,
+  },
+  ASR_RESOURCE_BUSY: {
+    tone: 'error',
+    messageKey: 'settings:general.voiceResourceBusy',
     retryable: true,
   },
   ASR_INIT_FAILED: {

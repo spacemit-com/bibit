@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import type { ReactElement } from 'react'
 
 const h = vi.hoisted(() => ({
   surface: 'main' as 'main' | 'voice-ball' | 'voice-overlay',
@@ -10,10 +11,12 @@ const h = vi.hoisted(() => ({
   preloadLocales: vi.fn(async (_entries: unknown) => {}),
   activeEntries: [],
   readyHandlers: [] as Array<() => void>,
+  invoke: vi.fn().mockResolvedValue(undefined),
+  createRouter: vi.fn().mockReturnValue('mocked-router'),
 }))
 
 // Mock ReactDOM
-const mockRender = vi.fn(() => {
+const mockRender = vi.fn((_element: unknown) => {
   h.order.push('render')
 })
 const mockCreateRoot = vi.fn().mockReturnValue({ render: mockRender })
@@ -28,9 +31,11 @@ vi.mock('react-dom/client', () => ({
 // Mock router
 vi.mock('@tanstack/react-router', () => ({
   RouterProvider: ({ router }: { router: any }) => `<RouterProvider router={router} />`,
-  createRouter: vi.fn().mockReturnValue('mocked-router'),
+  createRouter: h.createRouter,
   createRootRoute: vi.fn(),
 }))
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }))
 
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({ label: 'main' }),
@@ -93,11 +98,87 @@ describe('main.tsx', () => {
     h.readyHandlers = []
     h.order = []
     h.surface = 'main'
+    localStorage.clear()
+    window.history.replaceState(null, '', '/')
     document.body.classList.remove('loaded')
+    document.body.classList.remove('bibit-voice-surface')
+    document.documentElement.classList.remove('bibit-voice-surface')
   })
 
   afterEach(() => {
+    document.oncontextmenu = null
     vi.resetModules()
+  })
+
+  it('restores the extensions page and opens the main window only after app-ready', async () => {
+    localStorage.setItem('plugin-restart-route', '/settings/extensions')
+    await import('../main')
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+    expect(window.location.pathname).toBe('/settings/extensions')
+    expect(localStorage.getItem('plugin-restart-route')).toBeNull()
+    expect(h.invoke).not.toHaveBeenCalledWith('open_main_window')
+    h.readyHandlers[0]()
+    await vi.waitFor(() => expect(h.invoke).toHaveBeenCalledWith('open_main_window'))
+  })
+
+  it('keeps ordinary background startup hidden without a restart request', async () => {
+    await import('../main')
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+    h.readyHandlers[0]()
+    await vi.waitFor(() => expect(h.preloadLocales).toHaveBeenCalled())
+    expect(h.invoke).not.toHaveBeenCalledWith('open_main_window')
+    expect(window.location.pathname).toBe('/')
+  })
+
+  it('does not let voice-overlay consume the main-window restart request', async () => {
+    h.surface = 'voice-overlay'
+    localStorage.setItem('plugin-restart-route', '/settings/extensions')
+    await import('../main')
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+    expect(localStorage.getItem('plugin-restart-route')).toBe('/settings/extensions')
+    expect(window.location.pathname).toBe('/')
+    expect(h.invoke).not.toHaveBeenCalledWith('open_main_window')
+  })
+
+  it('does not let the voice-ball surface consume the main-window restart request', async () => {
+    h.surface = 'voice-ball'
+    localStorage.setItem('plugin-restart-route', '/settings/extensions')
+    await import('../main')
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+    // 悬浮球窗面恢复渲染，但同样不能消费主窗口的重启目的地。
+    expect(localStorage.getItem('plugin-restart-route')).toBe('/settings/extensions')
+    expect(window.location.pathname).toBe('/')
+    expect(h.invoke).not.toHaveBeenCalledWith('open_main_window')
+  })
+
+  it('consumes the return request only once across subsequent boots', async () => {
+    localStorage.setItem('plugin-restart-route', '/settings/extensions')
+    await import('../main')
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+    h.readyHandlers[0]()
+    await vi.waitFor(() => expect(h.invoke).toHaveBeenCalledWith('open_main_window'))
+
+    vi.resetModules()
+    h.invoke.mockClear()
+    h.readyHandlers = []
+    window.history.replaceState(null, '', '/')
+    await import('../main')
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledTimes(2))
+    h.readyHandlers[0]()
+    await vi.waitFor(() => expect(h.preloadLocales).toHaveBeenCalledTimes(2))
+    expect(h.invoke).not.toHaveBeenCalledWith('open_main_window')
+    expect(window.location.pathname).toBe('/')
+  })
+
+  it('discards an invalid restart destination without opening a window', async () => {
+    localStorage.setItem('plugin-restart-route', 'https://example.com')
+    await import('../main')
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+    h.readyHandlers[0]()
+    await vi.waitFor(() => expect(h.preloadLocales).toHaveBeenCalled())
+    expect(window.location.pathname).toBe('/')
+    expect(localStorage.getItem('plugin-restart-route')).toBeNull()
+    expect(h.invoke).not.toHaveBeenCalledWith('open_main_window')
   })
 
   it('renders the app shell on boot', async () => {
@@ -121,18 +202,54 @@ describe('main.tsx', () => {
     await vi.waitFor(() => expect(h.preloadLocales).toHaveBeenCalledWith(h.activeEntries))
   })
 
-  it('renders voice-ball before global boot tasks', async () => {
+  it('mounts the keyboard-only ball on the voice-ball surface without the app shell', async () => {
     h.surface = 'voice-ball'
 
     await import('../main')
 
-    await vi.waitFor(() => expect(mockRender).toHaveBeenCalled())
-    expect(mockRender.mock.calls[0][0].props.children.type).toBe(h.voiceBall)
-    expect(h.preloadLocales).not.toHaveBeenCalled()
-    expect(document.body).toHaveClass('loaded')
-    // 悬浮球窗口有自己的 JS 上下文，语言包不加载就会把 t() 的 key 当文案显示
-    // （tooltip 直接变成 `chat:openVoiceInput`）。
+    // 悬浮球窗面恢复：单独加载语言包并挂载键盘版球，不启动主窗口那套路由/扩展/桥。
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+    const tree = mockRender.mock.calls[0][0] as ReactElement<{ children: ReactElement }>
+    const ball = tree.props.children
+    expect(ball.type).toBe(h.voiceBall)
+    expect(ball.props).toEqual({ keyboardOnly: true })
+    expect(h.ensureLocalesLoaded).toHaveBeenCalledOnce()
+    // 语言包先就绪再挂球，避免 tooltip/aria-label 退回 i18n key。
     expect(h.order).toEqual(['locales', 'render'])
+    expect(mockCreateRoot).toHaveBeenCalledWith(mockRootElement)
+    expect(h.createRouter).not.toHaveBeenCalled()
+    expect(h.preloadLocales).not.toHaveBeenCalled()
+    // 仍是透明 voice surface，球是键盘快速对话的入口。
+    expect(document.documentElement).toHaveClass('bibit-voice-surface')
+    expect(document.body).toHaveClass('bibit-voice-surface')
+    expect(document.body).toHaveClass('loaded')
+  })
+
+  it.each([
+    ['voice-ball', true],
+    ['voice-overlay', false],
+    ['main', false],
+  ] as const)('cancels the default context menu on %s only when expected', async (surface, expected) => {
+    h.surface = surface
+    await import('../main')
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })
+    document.body.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(expected)
+  })
+
+  it('boots the quick-chat voice-overlay surface without the voice ball', async () => {
+    h.surface = 'voice-overlay'
+
+    await import('../main')
+
+    // 快捷对话浮窗继续走正常路由/语言包启动，只是不再有悬浮球。
+    await vi.waitFor(() => expect(mockRender).toHaveBeenCalledOnce())
+    const tree = mockRender.mock.calls[0][0] as ReactElement<{ children: ReactElement }>
+    expect(tree.props.children.type).not.toBe(h.voiceBall)
+    expect(h.ensureLocalesLoaded).toHaveBeenCalled()
+    expect(h.voiceBall).not.toHaveBeenCalled()
   })
 
   it('should not render app when root element already has content', async () => {

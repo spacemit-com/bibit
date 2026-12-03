@@ -205,6 +205,36 @@ describe('CodeBlockCopyButton', () => {
     })
   })
 
+  it('clears the copied-state reset timer when unmounted', async () => {
+    const user = userEvent.setup()
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout')
+    const writeTextSpy = vi
+      .spyOn(navigator.clipboard, 'writeText')
+      .mockResolvedValue(undefined)
+    const view = render(
+      <CodeBlock code="const x = 1" language="typescript">
+        <CodeBlockCopyButton timeout={2500} />
+      </CodeBlock>
+    )
+
+    try {
+      await user.click(screen.getByRole('button'))
+      await waitFor(() => expect(writeTextSpy).toHaveBeenCalledOnce())
+      const timerIndex = setTimeoutSpy.mock.calls.findIndex(([, delay]) => delay === 2500)
+      expect(timerIndex).toBeGreaterThanOrEqual(0)
+      const resetTimer = setTimeoutSpy.mock.results[timerIndex].value
+
+      view.unmount()
+
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(resetTimer)
+    } finally {
+      view.unmount()
+      setTimeoutSpy.mockRestore()
+      clearTimeoutSpy.mockRestore()
+    }
+  })
+
   it('calls onError when clipboard API is unavailable', async () => {
     const user = userEvent.setup()
     const onError = vi.fn()

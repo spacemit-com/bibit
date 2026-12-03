@@ -2,6 +2,10 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { act, renderHook } from '@testing-library/react'
 import { useThreads } from '../useThreads'
 import { useConversationCardState } from '@/stores/conversation-card-state'
+import { emitTo } from '@tauri-apps/api/event'
+
+vi.mock('@tauri-apps/api/event', () => ({ emitTo: vi.fn().mockResolvedValue(undefined) }))
+vi.mock('@/lib/platform/utils', () => ({ isPlatformTauri: () => true }))
 
 vi.mock('@/services/threads', () => ({
   createThread: vi.fn(),
@@ -128,13 +132,22 @@ describe('useThreads - coverage', () => {
       mockDeleteThread.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
       remove()
       expect(useConversationCardState.getState().opened).toHaveLength(1)
+      expect(emitTo).not.toHaveBeenCalled()
       await act(async () => { finish(); await Promise.resolve() })
       expect(useConversationCardState.getState().opened).toHaveLength(0)
+      expect(emitTo).toHaveBeenCalledWith('voice-overlay', 'conversation-thread-deleted', {
+        sessionId: 't1', targetId: 'target-a',
+      })
+      expect(emitTo).toHaveBeenCalledWith('main', 'conversation-thread-deleted', {
+        sessionId: 't1', targetId: 'target-a',
+      })
+      vi.mocked(emitTo).mockClear()
       prepare()
       const log = vi.spyOn(console, 'error').mockImplementation(() => {})
       mockDeleteThread.mockRejectedValueOnce(new Error('删除失败'))
       await act(async () => { remove(); await Promise.resolve() })
       expect(useConversationCardState.getState().opened).toHaveLength(1)
+      expect(emitTo).not.toHaveBeenCalled()
       log.mockRestore()
     }
   )

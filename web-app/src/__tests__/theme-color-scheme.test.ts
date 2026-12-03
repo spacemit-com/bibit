@@ -1,12 +1,15 @@
 import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 // `color-scheme` is the only switch a UA reads for the form controls it paints
 // itself (select chrome, spin buttons, non-overlay scrollbars). Removing it
 // silently brings back "dark app, light native widgets" — verified on the K3
 // boards before this was added, so it is asserted here rather than trusted.
-const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8')
+// Resolve from the test file, not process.cwd(): the suite also runs from the
+// repository root (yarn test:all), where `src/index.css` does not exist.
+const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../index.css'), 'utf8')
 
 const blockFor = (selector: string) =>
   css.match(new RegExp(`${selector}\\s*\\{[^}]*\\}`, 's'))?.[0] ?? ''

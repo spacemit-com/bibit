@@ -10,6 +10,11 @@ import {
   createTauriServiceGatewayInvoke,
   setRuntimeFeatureCapabilityGrants,
 } from '../index'
+import {
+  createFeatureRegistryProjection,
+  type FeatureRegistrySourceEntry,
+} from '@/features/host/registry'
+import { clearFeatureModuleCache } from '@/features/host/loadFeatureModule'
 
 const agentHubManifest: FeatureManifestV1 = {
   manifestSchemaVersion: 1,
@@ -39,6 +44,7 @@ describe('default feature host API', () => {
       features: {},
       serviceOperations: {},
     })
+    clearFeatureModuleCache()
   })
 
   it('grants registered external services approved for the feature', () => {
@@ -225,6 +231,62 @@ describe('default feature host API', () => {
       navigate: vi.fn(),
     })
     expect(served.getCapability('host:actions')).toBeDefined()
+  })
+
+  it('binds feature.open to the manifest Feature, not the caller context', async () => {
+    setRuntimeFeatureCapabilityGrants({
+      version: 1,
+      features: { 'agent-hub': ['host:actions'] },
+      serviceOperations: {},
+    })
+    const registered: FeatureRegistrySourceEntry = {
+      packageName: '@bibit/feature-agent-hub',
+      manifest: {
+        ...agentHubManifest,
+        requiredHostCapabilities: ['host:actions'],
+        contributions: {
+          pages: [{ id: 'home', path: 'home', surfaces: ['main'] }],
+          settings: [],
+          conversation: [],
+          locales: ['en'],
+        },
+      },
+      load: async () => ({
+        default: {
+          sdkApiVersion: 1,
+          pages: { home: () => null },
+        },
+      }),
+    }
+    const navigate = vi.fn()
+    const registry = createFeatureRegistryProjection([registered], {
+      target: 'desktop',
+      surface: 'main',
+    })
+    const manifest: FeatureManifestV1 = {
+      ...agentHubManifest,
+      requiredHostCapabilities: ['host:actions'],
+    }
+    const hostApi = createDefaultFeatureHostApi(manifest, true, undefined, {
+      navigate,
+      // A caller-provided origin must be replaced by the manifest's id.
+      featureId: 'other-feature',
+      registry,
+    })
+    const actions = hostApi.getCapability('host:actions')
+    expect(actions).toBeDefined()
+
+    await expect(
+      actions!.invoke('feature.open', {
+        target: { kind: 'page', contributionId: 'home' },
+      })
+    ).resolves.toEqual({ status: 'completed' })
+    expect(navigate).toHaveBeenCalledWith({
+      to: '/features/$featureId/$',
+      params: { featureId: 'agent-hub', _splat: 'home' },
+      search: undefined,
+      replace: false,
+    })
   })
 
   it('forwards aborts to the native request cancellation command', async () => {

@@ -7,6 +7,8 @@ import { VoiceBall } from '@/components/VoiceBall'
 import { currentWindowSurface } from '@/lib/window-surface'
 import { installConsoleLogForwarding } from '@/services/app/console-logger'
 import { logStartupTrace, traceStartup } from '@/services/app/startup-trace'
+import { localStorageKey } from '@/constants/localStorage'
+import { route } from '@/constants/routes'
 
 import './index.css'
 
@@ -90,8 +92,8 @@ const appReady = async (): Promise<void> => {
 const boot = async () => {
   traceStartup('boot_start')
   const surface = currentWindowSurface()
-  // 每个 webview 都有自己的 JS 上下文，语言包也得各自加载。浮窗窗面里也有 t()
-  // 出来的文案（悬浮球 tooltip / aria-label），少这一步就会退回显示 i18n key。
+  // 每个 webview 都有自己的 JS 上下文，语言包也得各自加载。快捷对话浮窗里也有 t()
+  // 出来的文案（窗口标题、空态提示），少这一步就会退回显示 i18n key。
   // The base locales carry no feature-registry dependency and take real time to
   // fetch and evaluate, so start them now and let them overlap the plugin IPC
   // below instead of running after it.
@@ -99,10 +101,14 @@ const boot = async () => {
     ensureLocalesLoaded()
   )
   if (surface === 'voice-ball') {
+    // 悬浮球窗面只负责打开键盘快速对话：单独加载语言包并挂载键盘版球，
+    // 不启动主窗口的路由、扩展注册或服务桥。语音采集/转写保持下线。
+    // 桌面悬浮球没有页面导航，不显示 WebView 的默认右键菜单。
+    document.oncontextmenu = (event) => event.preventDefault()
     document.documentElement.classList.add('bibit-voice-surface')
     document.body.classList.add('bibit-voice-surface')
     await localesReady
-    const content = <VoiceBall />
+    const content = <VoiceBall keyboardOnly />
     if (renderRoot(content)) document.body.classList.add('loaded')
     return
   }
@@ -162,6 +168,19 @@ const boot = async () => {
   await localesReady
   traceStartup('i18n_ready')
 
+  let restorePluginPage = false
+  if (surface === 'main') {
+    try {
+      const destination = localStorage.getItem(localStorageKey.pluginRestartRoute)
+      localStorage.removeItem(localStorageKey.pluginRestartRoute)
+      restorePluginPage = destination === route.settings.extensions
+      if (restorePluginPage) {
+        window.history.replaceState(window.history.state, '', route.settings.extensions)
+      }
+    } catch (error) {
+      console.warn('Failed to restore the plugin settings page:', error)
+    }
+  }
   const router = createRouter({ routeTree })
 
   // Subscribe before rendering so the signal cannot be missed.
@@ -170,6 +189,14 @@ const boot = async () => {
   renderRoot(<RouterProvider router={router} />)
   traceStartup('rendered')
   logStartupTrace()
+
+  if (restorePluginPage) {
+    // 后台自启参数会随重启保留；界面就绪后再显式唤起主窗口。
+    void windowReady?.then(async () => {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('open_main_window')
+    }).catch((error) => console.error('Failed to reopen the main window:', error))
+  }
 
   if (surface === 'main') {
     const [{ activeFeatureRegistry }, { preloadFeatureNavigationLocales }] =

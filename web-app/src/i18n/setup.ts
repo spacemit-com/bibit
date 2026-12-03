@@ -79,6 +79,16 @@ export const ensureLocalesLoaded = async (): Promise<void> => {
 const isLocaleResource = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
+// 插件包在首帧之后才求值（见 main.tsx 的 feature preload），它的词典因此晚于界面挂载。
+// 注册必须可观察：订阅方重渲染一次，标题才会从 manifest 兜底值换成当前语言的文案，
+// 而不是停在那里等一次无关的路由切换。
+const featureLocaleListeners = new Set<() => void>()
+
+export const subscribeFeatureLocales = (listener: () => void): (() => void) => {
+  featureLocaleListeners.add(listener)
+  return () => featureLocaleListeners.delete(listener)
+}
+
 export const registerFeatureLocales = (
   featureId: string,
   locales: Readonly<Record<string, Readonly<Record<string, unknown>>>>
@@ -101,6 +111,7 @@ export const registerFeatureLocales = (
     resources[language][featureId] = resource
   }
   if (!namespaces.includes(featureId)) namespaces.push(featureId)
+  for (const listener of [...featureLocaleListeners]) listener()
 }
 
 // Get stored language preference
@@ -114,12 +125,13 @@ const getStoredLanguage = (): SupportedLanguage => {
   }
 }
 
-// Translation function
-const translate = (
+/** Translate a view that is still displaying an earlier language snapshot. */
+export const translateForLanguage = (
+  language: string,
   key: string,
   options: Record<string, unknown> = {}
 ): string => {
-  const { language, fallbackLng, resources: res, defaultNS } = i18nInstance
+  const { fallbackLng, resources: res, defaultNS } = i18nInstance
 
   // Parse key to extract namespace and actual key
   let namespace = defaultNS
@@ -169,6 +181,9 @@ const translate = (
 
   return String(translation)
 }
+
+const translate = (key: string, options?: Record<string, unknown>) =>
+  translateForLanguage(i18nInstance.language, key, options)
 
 // Change language function
 const changeLanguage = (lng: string): void => {

@@ -1,0 +1,39 @@
+{
+  "name": "reject-interaction-missing-capability",
+  "expect": "reject",
+  "note": "An interaction names a service but does not request service:<serviceId>.",
+  "manifest": {
+    "manifestSchemaVersion": 1,
+    "sdkApiVersion": 1,
+    "id": "conformance",
+    "version": "0.1.0",
+    "owner": "platform-team",
+    "display": {
+      "titleKey": "conformance:title",
+      "fallbackTitle": "Conformance",
+      "iconKey": "feature"
+    },
+    "targets": [
+      "desktop"
+    ],
+    "requiredHostCapabilities": [
+      "host:actions"
+    ],
+    "contributions": {
+      "pages": [],
+      "settings": [],
+      "conversation": [],
+      "interactions": [
+        {
+          "id": "pending-approvals",
+          "serviceId": "store",
+          "listOperationId": "interactions.list",
+          "respondOperationId": "interactions.respond"
+        }
+      ],
+      "locales": [
+        "en"
+      ]
+    }
+  }
+}

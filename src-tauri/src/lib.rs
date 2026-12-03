@@ -1,24 +1,34 @@
 pub mod core;
+#[cfg(feature = "desktop")]
+pub mod file_results;
 #[cfg(feature = "demo-runtime")]
 pub mod demo_runtime;
 #[cfg(feature = "desktop")]
 pub mod desktop_integration;
 pub mod external_services;
-#[cfg(feature = "desktop")]
-pub mod knowledge;
 pub mod feature_capabilities;
 pub mod feature_file_grants;
 pub mod feature_service_jobs;
+#[cfg(feature = "desktop")]
+pub mod generated_files;
 pub mod startup_trace;
 #[cfg(feature = "desktop")]
 pub mod runtime;
+#[cfg(feature = "desktop")]
+pub mod screenshot;
 #[cfg(feature = "desktop")]
 pub mod status_popup;
 pub mod trusted_plugins;
 #[cfg(feature = "desktop")]
 pub mod voice_overlay;
+pub(crate) mod input_policy;
+mod voice_ball_geometry;
 #[cfg(feature = "desktop")]
 pub mod voice_tool;
+#[cfg(feature = "desktop")]
+pub mod local_model_status;
+#[cfg(feature = "desktop")]
+mod overlay_lifecycle;
 
 pub mod window_health;
 
@@ -139,9 +149,27 @@ static GRACEFUL_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static BUSY_MODELS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(feature = "desktop")]
+fn clear_screenshot_inbox_on_exit<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
+    if let Some(inbox) = app_handle.try_state::<screenshot::commands::ScreenshotInbox>() {
+        if let Err(error) = inbox.clear() {
+            log::error!("screenshot.inbox_clear_on_exit_failed error={error}");
+        }
+    }
+}
+
 #[tauri::command]
 async fn confirm_exit<R: tauri::Runtime>(app_handle: tauri::AppHandle<R>) {
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    // std::process::exit 不触发 RunEvent::Exit，这里必须先撤销受管快捷键。
+    #[cfg(feature = "desktop")]
+    if let Some(integration) =
+        app_handle.try_state::<desktop_integration::DesktopIntegrationState>()
+    {
+        integration.shutdown();
+    }
+    #[cfg(feature = "desktop")]
+    clear_screenshot_inbox_on_exit(&app_handle);
     #[cfg(feature = "desktop")]
     stop_runtime_on_exit(&app_handle).await;
     tokio::spawn(async {
@@ -277,31 +305,33 @@ pub fn run() {
         desktop_integration::desktop_integration_status,
         desktop_integration::desktop_integration_set_resident,
         desktop_integration::desktop_integration_set_autostart,
-        desktop_integration::desktop_integration_set_global_shortcut,
+        desktop_integration::desktop_integration_set_screenshot,
+        desktop_integration::desktop_integration_ack_screenshot_notice,
         desktop_integration::desktop_integration_set_popup_geometry,
         voice_overlay::show_voice_overlay,
-        voice_overlay::update_voice_ball_position,
+        voice_overlay::sync_voice_ball_geometry,
         voice_overlay::get_voice_ball_position,
+        voice_overlay::voice_ball_blanked,
         voice_overlay::voice_overlay_generation,
         voice_overlay::hide_voice_overlay,
-        voice_overlay::get_voice_overlay_position,
-        voice_overlay::update_voice_overlay_offset,
+        voice_overlay::get_voice_overlay_geometry,
+        voice_overlay::set_voice_overlay_geometry,
+        voice_overlay::cancel_voice_overlay_geometry,
         voice_overlay::voice_overlay_blanked,
-        voice_overlay::voice_ball_blanked,
-        voice_tool::voice_tool_start_manual_asr,
-        voice_tool::voice_tool_cancel,
-        voice_tool::voice_tool_cancel_current,
-        voice_tool::voice_tool_replay_events,
-        voice_tool::voice_tool_get_status,
-        voice_tool::voice_tool_set_switches,
-        voice_tool::voice_tool_set_asr_model,
+        local_model_status::local_model_status_snapshot,
         status_popup::conversation::conversation_snapshot,
         status_popup::conversation::conversation_select_session,
         status_popup::conversation::conversation_update_draft,
         status_popup::conversation::conversation_create_message,
         status_popup::conversation::conversation_modify_message,
         status_popup::conversation::conversation_delete_message,
-        knowledge::commands::knowledge_retrieve,
+        screenshot::commands::screenshot_capture_region,
+        screenshot::commands::screenshot_discard,
+        screenshot::commands::screenshot_session_deleted,
+        screenshot::commands::screenshot_pending,
+        screenshot::commands::screenshot_ack,
+        screenshot::commands::screenshot_failure,
+        runtime::commands::runtime_session_attachment_grant_screenshot,
         runtime::commands::runtime_start,
         runtime::commands::runtime_stop,
         runtime::commands::runtime_controller_acquire,
@@ -318,7 +348,11 @@ pub fn run() {
         runtime::commands::runtime_session_history_window,
         runtime::commands::runtime_target_identity,
         runtime::cli::runtime_cli_handoff,
+        runtime::cli::runtime_cli_handoff_status,
         runtime::commands::runtime_session_submit,
+        file_results::file_result_action,
+        generated_files::commands::generated_files_inspect,
+        generated_files::commands::generated_file_action,
         runtime::commands::runtime_session_attachment_select,
         runtime::commands::runtime_session_attachment_upload,
         runtime::commands::runtime_session_attachment_discard,
@@ -352,6 +386,7 @@ pub fn run() {
         feature_service_jobs::feature_service_job_events,
         feature_service_jobs::feature_service_job_cancel,
         trusted_plugins::trusted_plugin_install,
+        trusted_plugins::trusted_plugin_bundle_directory,
         trusted_plugins::trusted_plugin_activate,
         trusted_plugins::trusted_plugin_rollback,
         trusted_plugins::trusted_plugin_deactivate,
@@ -375,9 +410,12 @@ pub fn run() {
         .manage(status_popup::StatusPopupController::default())
         .manage(status_popup::conversation::ConversationCoordinator::default())
         .manage(runtime::controller::ControllerLeaseManager::default())
+        .manage(runtime::cli::CliHandoffRegistry::default())
         .manage(voice_tool::VoiceEventBuffer::default())
         .manage(voice_tool::VoiceSessionState::default())
         .manage(voice_tool::VoiceBridgeTask::default());
+    #[cfg(feature = "desktop")]
+    let app_builder = app_builder.manage(screenshot::commands::ScreenshotInbox::default());
 
     #[cfg(feature = "demo-runtime")]
     let app_builder = app_builder.manage(demo_runtime::DemoRuntimeService::default());
@@ -418,6 +456,7 @@ pub fn run() {
                     .map_err(std::io::Error::other)?;
                 let resident_enabled = integration.resident_enabled();
                 app.manage(integration);
+                voice_tool::disable_voice_input();
                 let sink = runtime::commands::TauriRuntimeEventSink::new(app.handle().clone());
                 let runtime_cwd = runtime::commands::resolve_runtime_cwd(&data_root)
                     .map_err(|error| std::io::Error::other(error.message))?;
@@ -428,7 +467,11 @@ pub fn run() {
                     start_resident_components(app.handle());
                 }
                 let start_voice_listen = desktop_integration::started_for_voice_listen();
-                if desktop_integration::started_in_background() || start_voice_listen {
+                let start_screenshot = desktop_integration::started_for_screenshot();
+                if desktop_integration::started_in_background()
+                    || start_voice_listen
+                    || start_screenshot
+                {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.hide();
                     }
@@ -447,6 +490,15 @@ pub fn run() {
                                 );
                             }
                         });
+                    });
+                }
+                if resident_enabled && start_screenshot {
+                    let callback_app = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        if let Err(error) = voice_overlay::open_for_screenshot(&callback_app) {
+                            log::error!("screenshot.global_shortcut_startup_failed error={error}");
+                        }
                     });
                 }
             }
@@ -517,6 +569,10 @@ pub fn run() {
         if let RunEvent::Ready = &event {
             startup_trace::mark("event_loop_ready");
         }
+        #[cfg(feature = "desktop")]
+        if let RunEvent::WindowEvent { label, event: tauri::WindowEvent::Focused(true), .. } = &event {
+            app.state::<status_popup::conversation::ConversationCoordinator>().record_focus(label);
+        }
         if let RunEvent::WindowEvent {
             event: tauri::WindowEvent::CloseRequested { api, .. },
             label,
@@ -577,6 +633,16 @@ pub fn run() {
         }
         if let RunEvent::Exit = event {
             let app_handle = app.clone();
+
+            #[cfg(feature = "desktop")]
+            if let Some(integration) =
+                app_handle.try_state::<desktop_integration::DesktopIntegrationState>()
+            {
+                integration.shutdown();
+            }
+
+            #[cfg(feature = "desktop")]
+            clear_screenshot_inbox_on_exit(&app_handle);
 
             #[cfg(feature = "desktop")]
             voice_tool::stop_bridge(&app_handle);
@@ -641,11 +707,7 @@ pub fn run() {
 
 #[cfg(feature = "desktop")]
 pub(crate) fn start_resident_components(app: &tauri::AppHandle) {
-    #[cfg(target_os = "linux")]
-    desktop_integration::start_voice_listen_shortcut_listener(app.clone());
-    if let Err(error) = voice_overlay::prepare_ball(app) {
-        log::warn!("voice ball unavailable: {error}");
-    }
+    // 悬浮球保留为键盘快速对话入口；语音快捷键 IPC 仍不启动。
     // 浮窗开的是 visible(false) 的预热窗：每个显示入口（show_overlay_for_app）
     // 本来就会先 prepare_overlay，所以在首帧之前建它换不到任何东西，反过来让两个
     // webview 同时建窗、同时解析同一份 dist，把主窗口首帧顶后约 0.3-0.4s。
@@ -656,6 +718,9 @@ pub(crate) fn start_resident_components(app: &tauri::AppHandle) {
             setup::wait_for_app_ready(&app, std::time::Duration::from_secs(30)).await;
             let overlay_app = app.clone();
             if let Err(error) = app.run_on_main_thread(move || {
+                if let Err(error) = voice_overlay::prepare_ball(&overlay_app) {
+                    log::warn!("floating ball unavailable: {error}");
+                }
                 if let Err(error) = voice_overlay::prepare_overlay(&overlay_app) {
                     log::warn!("voice overlay unavailable: {error}");
                 }
@@ -665,8 +730,7 @@ pub(crate) fn start_resident_components(app: &tauri::AppHandle) {
             }
         });
     }
-    voice_tool::start_bridge(app.clone());
-    voice_tool::start_voice_selftest(app.clone());
+    // 不启动语音事件桥、自测或录音事件订阅。
     if option_env!("ENABLE_SYSTEM_TRAY_ICON").unwrap_or("true") == "true" {
         log::info!("Enabling system tray icon");
         status_popup::linux::tray::setup_linux_status_notifier(app.clone());

@@ -1,7 +1,7 @@
 {
   "name": "accept-unknown-navigation-group",
   "expect": "accept",
-  "note": "Navigation groups are ordering tokens, not a per-kind enum. A page may carry a token this build only knows for settings; the host orders it after the known groups instead of refusing the plugin.",
+  "note": "Navigation groups are ordering tokens, not a per-kind enum. A manifest may carry a group token this build does not know at all; the host orders it after the known groups instead of refusing the plugin.",
   "manifest": {
     "manifestSchemaVersion": 1,
     "sdkApiVersion": 1,

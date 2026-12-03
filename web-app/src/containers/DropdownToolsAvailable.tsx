@@ -1,4 +1,4 @@
-import { useState, memo } from 'react'
+import { useEffect, useState, memo } from 'react'
 
 import {
   DropDrawer,
@@ -21,6 +21,7 @@ import React from 'react'
 import { useAppState } from '@/hooks/useAppState'
 import { useTranslation } from '@/i18n/react-i18next-compat'
 import { cn } from '@/lib/utils'
+import { currentWindowSurface, VOICE_OVERLAY_CANCEL_EVENT } from '@/lib/window-surface'
 
 interface DropdownToolsAvailableProps {
   children: (isOpen: boolean, toolsCount: number) => React.ReactNode
@@ -41,6 +42,15 @@ export default memo(function DropdownToolsAvailable({
     setIsOpen(open)
     onOpenChange?.(open)
   }
+  useEffect(() => {
+    if (currentWindowSurface() !== 'voice-overlay') return
+    const closeOnOverlayHide = () => {
+      setIsOpen(false)
+      onOpenChange?.(false)
+    }
+    window.addEventListener(VOICE_OVERLAY_CANCEL_EVENT, closeOnOverlayHide)
+    return () => window.removeEventListener(VOICE_OVERLAY_CANCEL_EVENT, closeOnOverlayHide)
+  }, [onOpenChange])
   const { isToolDisabled, setToolDisabled, getDisabledTools } =
     useToolAvailable()
 
@@ -100,7 +110,7 @@ export default memo(function DropdownToolsAvailable({
 
   if (tools.length === 0) {
     return (
-      <DropDrawer onOpenChange={handleOpenChange}>
+      <DropDrawer open={isOpen} onOpenChange={handleOpenChange}>
         <DropDrawerTrigger asChild>{renderTrigger()}</DropDrawerTrigger>
         <DropDrawerContent align="start" className="max-w-64">
           <DropDrawerItem disabled>
@@ -114,7 +124,7 @@ export default memo(function DropdownToolsAvailable({
   const toolsByServer = getToolsByServer()
 
   return (
-    <DropDrawer onOpenChange={handleOpenChange}>
+    <DropDrawer open={isOpen} onOpenChange={handleOpenChange}>
       <DropDrawerTrigger asChild>{renderTrigger()}</DropDrawerTrigger>
       <DropDrawerContent
         side="top"

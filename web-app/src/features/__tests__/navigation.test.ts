@@ -35,7 +35,6 @@ describe('navigation groups this build does not know', () => {
     expect(grouped.features.map(({ id }) => id)).toEqual(['diagnostics'])
     expect(grouped.privacy.map(({ id }) => id)).toEqual(['memory'])
     expect(grouped.core).toEqual([])
-    expect(grouped.integrations).toEqual([])
   })
 
   it('sorts a mix of known and unknown groups by rank before order', () => {

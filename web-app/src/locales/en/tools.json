@@ -1,4 +1,10 @@
 {
+  "timeConfirmation": {
+    "title": "Disable automatic time synchronization?",
+    "impact": "Approval disables NTP and applies the requested date or time. Automatic synchronization remains disabled after success. Cancelling makes no changes.",
+    "confirm": "Disable automatic sync and continue",
+    "cancel": "Cancel"
+  },
   "toolApproval": {
     "title": "Tool Approval Required",
     "description": "The assistant wants to use {{toolName}}",
@@ -8,6 +14,10 @@
     "allowOnce": "Allow Once",
     "alwaysAllow": "Allow in thread",
     "parameters": "Tool Parameters",
-    "permissionScope": "Permissions granted apply only to this conversation."
+    "permissionScope": "Permissions granted apply only to this conversation.",
+    "noRollback": "No snapshot or automatic rollback is available: this action cannot be undone automatically."
+  },
+  "toolError": {
+    "unsupportedAction": "This action is not supported: {{detail}}"
   }
 }

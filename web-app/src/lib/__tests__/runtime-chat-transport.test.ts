@@ -131,6 +131,24 @@ describe('RuntimeChatTransport', () => {
     expect(shouldCancelRuntimeOnStreamClose(false)).toBe(true)
   })
 
+  it.each([false, true])('直接提交原始问题，历史知识上下文仅用于展示：%s', async legacyContext => {
+    setupInvoke([envelope('run_completed', 0)])
+    const request = options()
+    const question = '  @someone 解释 K3 接口\n'
+    request.messages[0] = {
+      ...request.messages[0],
+      parts: [{ type: 'text', text: legacyContext ? `${question}\n历史检索片段` : question }],
+      ...(legacyContext ? { metadata: { knowledgeContext: {
+        type: 'knowledge_retrieval', status: 'succeeded', question,
+        chunks: [{ id: 'c', content: '历史检索片段', documentId: 'd', documentName: '手册', similarity: 1 }], total: 1,
+      } } } : {}),
+    }
+    const stream = await new RuntimeChatTransport().sendMessages(request)
+    await drain(stream)
+    expect(h.invoke.mock.calls.find(([name]) => name === 'runtime_run_start')?.[1]).toMatchObject({ request: { prompt: question } })
+    expect(h.invoke.mock.calls.some(([name]) => name === 'knowledge_retrieve')).toBe(false)
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     h.handler = undefined
@@ -633,7 +651,7 @@ describe('RuntimeChatTransport', () => {
 
     expect(remaining).toContainEqual({
       type: 'error',
-      errorText: 'runtime_run_cancel failed: cancel_timeout: Hermes did not stop',
+      errorText: 'Could not stop this run: The runtime did not confirm cancellation in time.',
     })
     expect(h.unlisten).toHaveBeenCalledOnce()
   })
@@ -660,7 +678,9 @@ describe('RuntimeChatTransport', () => {
     )
   })
 
-  it('shows stable runtime error codes and messages', async () => {
+  it('把 Runtime 的失败原因交给诊断组件呈现，不再抛成聊天流错误', async () => {
+    // 用户报的症状：Runtime 已经说清楚原因，聊天里却只剩一句泛化的失败提示。
+    // 失败归 Runtime 组件显示（data-runtime-diagnostic），本轮正常收尾。
     setupInvoke([
       envelope('run_started', 0, { userMessageId: 'user-1' }),
       envelope('run_failed', 1, {
@@ -674,13 +694,44 @@ describe('RuntimeChatTransport', () => {
 
     const chunks = await drain(await new RuntimeChatTransport().sendMessages(options()))
 
-    expect(chunks.at(-1)).toEqual({
-      type: 'error',
-      errorText: 'process_exited: Hermes exited',
+    expect(chunks).toContainEqual({
+      type: 'data-runtime-diagnostic',
+      id: 'event-1-run_failed',
+      data: { level: 'warning', message: 'Hermes exited', code: 'process_exited' },
     })
+    expect(chunks.filter((chunk) => chunk.type === 'error')).toHaveLength(0)
+    expect(chunks.at(-1)).toEqual({ type: 'finish', finishReason: 'stop' })
   })
 
-  it('formats a structured Tauri command error without losing its code', async () => {
+  it('失败诊断带上 Runtime 的定位字段与可恢复说明，交给诊断卡原样呈现', async () => {
+    setupInvoke([
+      envelope('run_started', 0, { userMessageId: 'user-1' }),
+      envelope('run_failed', 1, {
+        error: {
+          code: 'security_denied',
+          message: 'capability not granted',
+          recoverable: false,
+          details: { tool: 'web_search', capability: 'network.access' },
+        },
+      }),
+    ])
+
+    const chunks = await drain(await new RuntimeChatTransport().sendMessages(options()))
+
+    expect(chunks).toContainEqual({
+      type: 'data-runtime-diagnostic',
+      id: 'event-1-run_failed',
+      data: {
+        level: 'warning',
+        message: 'capability not granted',
+        code: 'security_denied',
+        details: { tool: 'web_search', capability: 'network.access' },
+      },
+    })
+    expect(chunks.filter((chunk) => chunk.type === 'error')).toHaveLength(0)
+  })
+
+  it('formats a structured Tauri command error for the user', async () => {
     h.invoke.mockRejectedValueOnce({
       code: 'hermes_not_found',
       message: 'Hermes is not installed',
@@ -692,7 +743,7 @@ describe('RuntimeChatTransport', () => {
     expect(chunks).toEqual([
       {
         type: 'error',
-        errorText: 'hermes_not_found: Hermes is not installed',
+        errorText: 'Hermes is not installed.',
       },
     ])
     expect(h.unlisten).toHaveBeenCalledOnce()
@@ -1176,7 +1227,16 @@ describe('RuntimeChatTransport', () => {
         messageId: 'run-1',
         messageMetadata: { runtime: 'bianbu', runtimeEpoch: 'epoch-1' },
       },
-      { type: 'error', errorText: 'run_interrupted: runtime restarted' },
+      {
+        type: 'data-runtime-diagnostic',
+        id: 'run-1:run_failed',
+        data: {
+          level: 'warning',
+          message: 'runtime restarted',
+          code: 'run_interrupted',
+        },
+      },
+      { type: 'finish', finishReason: 'stop' },
     ])
   })
 

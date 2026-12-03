@@ -39,8 +39,12 @@ vi.mock('@/components/RuntimeControls', () => ({
 }))
 
 vi.mock('@/containers/ChatInput', () => ({
-  default: ({ initialMessage }: any) => (
-    <div data-testid="chat-input" data-initial={String(initialMessage)} />
+  default: ({ initialMessage, surface }: any) => (
+    <div
+      data-testid="chat-input"
+      data-initial={String(initialMessage)}
+      data-surface={surface ?? 'main'}
+    />
   ),
 }))
 
@@ -102,6 +106,36 @@ describe('status popup route', () => {
     expect(screen.queryByTestId('runtime-controls')).not.toBeInTheDocument()
     expect(screen.queryByTestId('chat-input')).not.toBeInTheDocument()
     expect(h.navigate).toHaveBeenCalledWith({ to: '/threads/$threadId', params: { threadId: 'voice-session' }, replace: true })
+  })
+
+  // 浮窗底色统一由 WindowSurfaceShell 绘制；紧凑状态栏弹窗负责自己的背景。
+  it('浮窗内容沿用壳层背景，紧凑浮窗自行铺不透明实色', () => {
+    const { container, rerender } = renderComponent()
+    expect(container.firstElementChild).toHaveClass('bg-background')
+
+    h.surface = 'voice-overlay'
+    const Component = Route.component as React.ComponentType
+    rerender(<Component />)
+    expect(container.firstElementChild).not.toHaveClass('bg-background')
+  })
+
+  it('快捷对话浮窗空态使用中性提示与键盘输入区', () => {
+    h.surface = 'voice-overlay'
+    renderComponent()
+
+    expect(screen.getByTestId('overlay-empty-state')).toBeInTheDocument()
+    // 不再出现「开始语音对话 / 点击小球」这类语音专用文案。
+    expect(screen.getByRole('heading', { name: 'Start a new conversation' })).toBeVisible()
+    expect(screen.getByTestId('chat-input')).toHaveAttribute('data-surface', 'overlay')
+    expect(screen.getByTestId('chat-input')).toHaveAttribute('data-initial', 'true')
+    expect(screen.queryByTestId('voice-composer')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('overlay-bubble-user')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('overlay-bubble-assistant')).not.toBeInTheDocument()
+  })
+
+  it('紧凑状态栏浮窗仍是主窗口键盘输入区', () => {
+    renderComponent()
+    expect(screen.getByTestId('chat-input')).toHaveAttribute('data-surface', 'main')
   })
 
   it('navigates to the coordinated selected session', () => {

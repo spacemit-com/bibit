@@ -1,5 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { mockDialogAnimation, finishDialogAnimation } from '@/test/dialogAnimation'
 import '@testing-library/jest-dom'
 
 const hoisted = vi.hoisted(() => ({
@@ -47,6 +48,7 @@ const openDialog = () => {
 }
 
 describe('ImportLlamacppModelDialog', () => {
+  afterEach(() => vi.restoreAllMocks())
   beforeEach(() => {
     vi.clearAllMocks()
     hoisted.validateGgufFile.mockResolvedValue({
@@ -56,6 +58,30 @@ describe('ImportLlamacppModelDialog', () => {
     hoisted.invoke.mockResolvedValue({
       metadata: { 'general.architecture': 'clip' },
     })
+  })
+
+  it.each(['Cancel', 'Import Model'])('通过 %s 关闭时保留已选文件，下次打开重置', async (method) => {
+    mockDialogAnimation()
+    hoisted.dialogOpen.mockResolvedValueOnce('/tmp/ok.gguf')
+    hoisted.pullModel.mockResolvedValueOnce(undefined)
+    render(<ImportLlamacppModelDialog provider={provider} trigger={<button>Open</button>} />)
+    openDialog()
+    fireEvent.click(screen.getByText('Select GGUF File'))
+    const dialog = screen.getByRole('dialog')
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Import Model' })).not.toBeDisabled())
+
+    fireEvent.click(screen.getByRole('button', { name: method }))
+
+    await waitFor(() => expect(dialog).toHaveAttribute('data-state', 'closed'))
+    expect(dialog).toHaveTextContent('ok.gguf')
+    expect(screen.queryByText('Select GGUF File')).not.toBeInTheDocument()
+    if (method === 'Cancel') expect(hoisted.pullModel).not.toHaveBeenCalled()
+    else expect(hoisted.pullModel).toHaveBeenCalledTimes(1)
+    finishDialogAnimation(dialog)
+    expect(dialog).not.toBeInTheDocument()
+    openDialog()
+    expect(screen.getByText('Select GGUF File')).toBeInTheDocument()
+    expect(screen.queryByText('ok.gguf')).not.toBeInTheDocument()
   })
 
   it('renders the trigger and opens the dialog content', () => {

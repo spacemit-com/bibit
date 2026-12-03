@@ -9,7 +9,7 @@ const h = vi.hoisted(() => ({
   sidebarWidth: 260,
   setLeftPanel: vi.fn(),
   setLeftPanelWidth: vi.fn(),
-  windowSurface: 'main' as 'main' | 'status-popup',
+  windowSurface: 'main' as 'main' | 'status-popup' | 'voice-overlay',
 }))
 
 // Tanstack router — avoid real router internals.
@@ -20,6 +20,8 @@ vi.mock('@tanstack/react-router', () => ({
     pathname: window.location.pathname,
     href: `${window.location.pathname}${window.location.search}${window.location.hash}`,
   }),
+  // The root layout mounts FeatureInteractionHost, which needs a navigator.
+  useNavigate: () => vi.fn(),
 }))
 
 // Tauri API
@@ -66,8 +68,13 @@ vi.mock('@/providers/ConversationSyncProvider', () => ({
 vi.mock('@/components/StatusPopupHeader', () => ({
   StatusPopupHeader: () => <div data-testid="status-popup-header" />,
 }))
+vi.mock('@/components/OverlayConversationLifecycle', () => ({
+  OverlayConversationLifecycle: () => <div data-testid="overlay-lifecycle" />,
+}))
 vi.mock('@/lib/window-surface', () => ({
   currentWindowSurface: () => h.windowSurface,
+  VOICE_OVERLAY_GEOMETRY_EVENT: 'voice-overlay-geometry-changed',
+  VOICE_OVERLAY_CANCEL_EVENT: 'voice-overlay-interaction-cancelled',
 }))
 
 // i18n
@@ -177,6 +184,20 @@ describe('__root route', () => {
     expect(screen.getByTestId('outlet')).toBeInTheDocument()
     expect(screen.queryByTestId('left-sidebar')).not.toBeInTheDocument()
     expect(screen.queryByTestId('attach-ingest')).not.toBeInTheDocument()
+  })
+
+  it('quick-chat surface keeps keyboard lifecycle but mounts no voice bridges', () => {
+    h.windowSurface = 'voice-overlay'
+    renderComponent()
+
+    expect(screen.getByTestId('status-popup-layout')).toBeInTheDocument()
+    expect(screen.getByTestId('overlay-lifecycle')).toBeInTheDocument()
+    expect(screen.getByTestId('outlet')).toBeInTheDocument()
+    // 语音状态/事件/忙碌桥已从真实挂载点断开，语音浮层/悬浮球不会渲染。
+    expect(document.querySelector('[data-testid="voice-status-bridge"]')).toBeNull()
+    expect(document.querySelector('[data-testid="voice-overlay-bridge"]')).toBeNull()
+    expect(document.querySelector('[data-testid="voice-ball-busy-bridge"]')).toBeNull()
+    expect(document.querySelector('[data-testid="voice-composer"]')).toBeNull()
   })
 
   it('hides the main sidebar on settings routes', () => {

@@ -1,0 +1,40 @@
+{
+  "name": "reject-interaction-same-operation-alias",
+  "expect": "reject",
+  "note": "The .vN release alias selects the same implementation, so list and respond must not canonicalize to one operation.",
+  "manifest": {
+    "manifestSchemaVersion": 1,
+    "sdkApiVersion": 1,
+    "id": "conformance",
+    "version": "0.1.0",
+    "owner": "platform-team",
+    "display": {
+      "titleKey": "conformance:title",
+      "fallbackTitle": "Conformance",
+      "iconKey": "feature"
+    },
+    "targets": [
+      "desktop"
+    ],
+    "requiredHostCapabilities": [
+      "host:actions",
+      "service:store"
+    ],
+    "contributions": {
+      "pages": [],
+      "settings": [],
+      "conversation": [],
+      "interactions": [
+        {
+          "id": "pending-approvals",
+          "serviceId": "store",
+          "listOperationId": "interactions.list",
+          "respondOperationId": "interactions.list.v1"
+        }
+      ],
+      "locales": [
+        "en"
+      ]
+    }
+  }
+}

@@ -20,6 +20,7 @@ import { CodeBlock } from './code-block'
 import { useToolApprovalRequests } from '@/hooks/useToolApprovalRequests'
 import { Citations } from '@/components/Citations'
 import { parseCitationsFromToolOutput } from '@/lib/citation-parser'
+import { unsupportedActionDetail } from '@/lib/tool-errors'
 import { PermissionPresenterHost } from '@/features/conversation/PermissionPresenterHost'
 import type { ConversationContributionRegistry } from '@/features/conversation/contributionRegistry'
 import { Button } from '@/components/ui/button'
@@ -367,6 +368,7 @@ export const ToolOutput = memo(
       () => (output ? parseCitationsFromToolOutput(output) : null),
       [output]
     )
+    const unsupportedAction = useMemo(() => unsupportedActionDetail(output), [output])
 
     const Output = useMemo(() => {
       if (!(output || errorText)) {
@@ -380,6 +382,14 @@ export const ToolOutput = memo(
             anchorPrefix={messageId ? `cite-${messageId}` : undefined}
             indexOffset={citationOffset}
           />
+        )
+      }
+
+      if (unsupportedAction) {
+        return (
+          <p role="status" className="text-sm text-amber-600">
+            {t('tools:toolError.unsupportedAction', { detail: unsupportedAction })}
+          </p>
         )
       }
 

@@ -107,6 +107,7 @@ describe('ExtensionProvider', () => {
     h.load.mockRejectedValue(new Error('boom'))
     renderProvider()
     expect(await screen.findByTestId('child')).toBeInTheDocument()
+    await waitFor(() => expect(h.emit).toHaveBeenCalledWith('app-ready'))
   })
 
   it('finishes immediately on non-main windows without loading extensions', async () => {

@@ -206,17 +206,13 @@ pub fn tray_icon() -> tauri::image::Image<'static> {
 #[cfg(feature = "desktop")]
 pub fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let labels = crate::core::native_text::current();
-    let toggle_voice_ball_i = MenuItem::with_id(
-        app,
-        "toggle_voice_ball",
-        labels.toggle_voice_ball,
-        true,
-        None::<&str>,
-    )?;
     let show_i = MenuItem::with_id(app, "open", labels.open_main, true, None::<&str>)?;
+    let ball_i = MenuItem::with_id(
+        app, "toggle-ball", labels.toggle_voice_ball, true, None::<&str>,
+    )?;
     let quit_i = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
     let separator_i = PredefinedMenuItem::separator(app)?;
-    Menu::with_items(app, &[&toggle_voice_ball_i, &show_i, &separator_i, &quit_i])
+    Menu::with_items(app, &[&ball_i, &show_i, &separator_i, &quit_i])
 }
 
 #[cfg(feature = "desktop")]
@@ -242,7 +238,7 @@ pub fn setup_tauri_tray(app: &AppHandle, tray_id: &str) -> tauri::Result<TrayIco
             }
         })
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "toggle_voice_ball" => {
+            "toggle-ball" => {
                 if let Err(error) = crate::voice_overlay::toggle_ball(app) {
                     log::error!("voice_ball.fallback_toggle_failed error={error}");
                 }

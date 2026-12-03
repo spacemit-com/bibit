@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import React from 'react'
+import i18n from '@/i18n/setup'
 
 const h = vi.hoisted(() => ({
   sessionEvents: false,
@@ -159,6 +160,7 @@ const RuntimeChatHarness = ({ sessionId = 'new-thread' }: { sessionId?: string }
 describe('Index route', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    i18n.changeLanguage('en')
     h.sessionEvents = false
     h.providers = []
     h.search = { threadModel: undefined }
@@ -175,11 +177,25 @@ describe('Index route', () => {
     const view = renderComponent()
     expect(screen.getByTestId('chat-input')).toBeInTheDocument()
     expect(screen.getByTestId('header-page')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'How can I help you today?' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Hi, I’m BiBit, your system-native Agent' })).toBeInTheDocument()
     h.sessionEvents = false
     const Component = Route.component as React.ComponentType
     view.rerender(<Component />)
     expect(screen.getByTestId('chat-input')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['zh-CN', '嗨，我是 BiBit，系统原生 Agent', '描述您想完成的事情，我帮您拆解并执行'],
+    ['en', 'Hi, I’m BiBit, your system-native Agent', 'Describe what you want to accomplish. I’ll break it down and get it done.'],
+  ])('首页在 %s 展示品牌标识及两行引导，保留输入区', (language, title, description) => {
+    i18n.changeLanguage(language)
+    const { container } = renderComponent()
+    expect(screen.getByRole('heading', { level: 1, name: title })).toBeInTheDocument()
+    expect(screen.getByText(description).tagName).toBe('P')
+    const logo = container.querySelector('img')
+    expect(logo).toHaveAttribute('src', 'images/bibit-logo.png')
+    expect(logo).toHaveAttribute('alt', '')
+    expect(screen.getByTestId('chat-input')).toHaveAttribute('data-initial', 'true')
   })
 
   it('validateSearch returns threadModel from search params', () => {
@@ -216,7 +232,7 @@ describe('Index route', () => {
     expect(screen.getByTestId('chat-input')).toBeInTheDocument()
     expect(screen.getByTestId('header-page')).toBeInTheDocument()
     expect(screen.queryByTestId('dropdown')).not.toBeInTheDocument()
-    expect(screen.getByText('How can I help you today?')).toBeInTheDocument()
+    expect(screen.getByText('Hi, I’m BiBit, your system-native Agent')).toBeInTheDocument()
   })
 
   it('renders chat UI when llamacpp provider has models', () => {

@@ -6,7 +6,7 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 #[cfg(target_os = "linux")]
 use std::{
@@ -18,14 +18,19 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-const CONFIG_VERSION: u8 = 3;
+const CONFIG_VERSION: u8 = 4;
 const CONFIG_FILE: &str = "desktop-integration.json";
 const AUTOSTART_FILE: &str = "BiBit.desktop";
 const DEFAULT_GLOBAL_SHORTCUT: &str = "Super+B";
+const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Super+Shift+S";
+const PRINT_KEY: &str = "Print";
 const SHORTCUT_BLOCK_START: &str = "<!-- bibit-global-shortcut:start -->";
 const SHORTCUT_BLOCK_END: &str = "<!-- bibit-global-shortcut:end -->";
+const PRINT_BACKUP_START: &str = "<!-- bibit-print-backup:";
 /// 全局快捷键拉起进程时携带的参数：直接开始一次语音录音。
 const VOICE_LISTEN_ARG: &str = "--start-voice-listen";
+/// 全局快捷键拉起进程时携带的参数：直接开始一次选区截图。
+pub const SCREENSHOT_ARG: &str = "--screenshot-region";
 #[cfg(target_os = "linux")]
 const VOICE_LISTEN_SOCKET: &str = "bibit-voice-listen.sock";
 #[cfg(target_os = "linux")]
@@ -74,7 +79,7 @@ impl PopupGeometryPreference {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VoiceBallPreference {
     pub screen_index: usize,
@@ -100,10 +105,38 @@ pub struct VoiceOverlayPreference {
 
 impl Default for VoiceOverlayPreference {
     fn default() -> Self {
-        // 默认：浮窗右下角贴住悬浮球右下角。
+        // 保留历史默认偏移，尺寸设置升级不迁移用户的位置。
         Self {
-            offset_x: -(crate::voice_overlay::VOICE_OVERLAY_WIDTH - crate::voice_overlay::VOICE_BALL_SIZE),
-            offset_y: -(crate::voice_overlay::VOICE_OVERLAY_HEIGHT - crate::voice_overlay::VOICE_BALL_SIZE),
+            offset_x: -(crate::voice_overlay::LEGACY_OVERLAY_WIDTH
+                - crate::voice_overlay::VOICE_BALL_SIZE),
+            offset_y: -(crate::voice_overlay::LEGACY_OVERLAY_HEIGHT
+                - crate::voice_overlay::VOICE_BALL_SIZE),
+        }
+    }
+}
+
+/// 截图问 Bibit 的入口设置。快捷键只在驻留开着时生效：没常驻时按下去只会
+/// 冷启动一个进程，不如让用户自己决定。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScreenshotPreference {
+    pub enabled: bool,
+    pub provider: String,
+    pub shortcut: String,
+    /// 额外接管 Print；默认关闭，避免抢走桌面已有的 Print 行为。
+    pub prtsc_compat: bool,
+    /// 首次隐私说明是否已确认。
+    pub notice_seen: bool,
+}
+
+impl Default for ScreenshotPreference {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: "auto".to_owned(),
+            shortcut: DEFAULT_SCREENSHOT_SHORTCUT.to_owned(),
+            prtsc_compat: false,
+            notice_seen: false,
         }
     }
 }
@@ -115,6 +148,7 @@ struct DesktopIntegrationConfig {
     resident_enabled: bool,
     autostart_enabled: bool,
     global_shortcut: String,
+    screenshot: ScreenshotPreference,
     popup_geometry: PopupGeometryPreference,
     voice_ball: VoiceBallPreference,
     voice_overlay: VoiceOverlayPreference,
@@ -127,11 +161,26 @@ impl Default for DesktopIntegrationConfig {
             resident_enabled: true,
             autostart_enabled: true,
             global_shortcut: DEFAULT_GLOBAL_SHORTCUT.to_owned(),
+            screenshot: ScreenshotPreference::default(),
             popup_geometry: PopupGeometryPreference::default(),
             voice_ball: VoiceBallPreference::default(),
             voice_overlay: VoiceOverlayPreference::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotStatus {
+    enabled: bool,
+    shortcut: String,
+    prtsc_compat: bool,
+    shortcut_registered: bool,
+    prtsc_registered: bool,
+    notice_seen: bool,
+    /// 当前会选中的截图后端（只读展示；可用 `BIBIT_SCREENSHOT_PROVIDER` 强制）。
+    provider: Option<String>,
+    provider_reason: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -142,6 +191,7 @@ pub struct DesktopIntegrationStatus {
     autostart_registered: bool,
     global_shortcut: String,
     global_shortcut_registered: bool,
+    screenshot: ScreenshotStatus,
     popup_geometry: PopupGeometryPreference,
 }
 
@@ -155,6 +205,13 @@ pub struct DesktopIntegrationState {
 }
 
 impl DesktopIntegrationState {
+    pub fn screenshot_provider(&self) -> String {
+        self.config.lock().map(|config| config.screenshot.provider.clone()).unwrap_or_else(|_| "auto".to_owned())
+    }
+    pub fn screenshot_enabled(&self) -> bool {
+        self.config.lock().map(|config| config.screenshot.enabled).unwrap_or(false)
+    }
+
     pub fn load(data_root: &Path) -> Result<Self, String> {
         let config_path = data_root.join(CONFIG_FILE);
         let mut config = match fs::read(&config_path) {
@@ -205,35 +262,58 @@ impl DesktopIntegrationState {
         self.config.lock().map(|config| config.voice_ball).unwrap_or_default()
     }
 
-    pub fn voice_overlay(&self) -> VoiceOverlayPreference {
-        self.config.lock().map(|config| config.voice_overlay).unwrap_or_default()
+    pub fn overlay_preferences(
+        &self,
+    ) -> Result<
+        (
+            PopupGeometryPreference,
+            VoiceBallPreference,
+            VoiceOverlayPreference,
+        ),
+        String,
+    > {
+        let config = self.config.lock().map_err(lock_error)?;
+        Ok((
+            config.popup_geometry,
+            config.voice_ball,
+            config.voice_overlay,
+        ))
     }
 
-    pub fn update_voice_overlay(
+    pub fn persist_overlay_geometry(
         &self,
-        preference: VoiceOverlayPreference,
+        width: i32,
+        height: i32,
+        ball: VoiceBallPreference,
+        overlay: VoiceOverlayPreference,
+    ) -> Result<PopupGeometryPreference, String> {
+        let mut config = self.config.lock().map_err(lock_error)?;
+        let mut next = config.clone();
+        next.popup_geometry = PopupGeometryPreference {
+            width,
+            height,
+            ..next.popup_geometry
+        }
+        .validate()?;
+        next.voice_ball = ball;
+        next.voice_overlay = overlay;
+        self.write_config(&next)?;
+        *config = next;
+        Ok(config.popup_geometry)
+    }
+
+    pub fn update_voice_ball(
+        &self,
+        preference: VoiceBallPreference,
         persist: bool,
     ) -> Result<(), String> {
-        let old = self.voice_overlay();
-        self.config.lock().map_err(lock_error)?.voice_overlay = preference;
+        let mut config = self.config.lock().map_err(lock_error)?;
+        let mut next = config.clone();
+        next.voice_ball = preference;
         if persist {
-            if let Err(error) = self.save() {
-                self.config.lock().map_err(lock_error)?.voice_overlay = old;
-                return Err(error);
-            }
+            self.write_config(&next)?;
         }
-        Ok(())
-    }
-
-    pub fn update_voice_ball(&self, preference: VoiceBallPreference, persist: bool) -> Result<(), String> {
-        let old = self.voice_ball();
-        self.config.lock().map_err(lock_error)?.voice_ball = preference;
-        if persist {
-            if let Err(error) = self.save() {
-                self.config.lock().map_err(lock_error)?.voice_ball = old;
-                return Err(error);
-            }
-        }
+        *config = next;
         Ok(())
     }
 
@@ -282,29 +362,51 @@ impl DesktopIntegrationState {
         geometry: PopupGeometryPreference,
     ) -> Result<PopupGeometryPreference, String> {
         let geometry = geometry.validate()?;
-        let old = self.popup_geometry();
-        self.config.lock().map_err(lock_error)?.popup_geometry = geometry;
-        if let Err(error) = self.save() {
-            self.config.lock().map_err(lock_error)?.popup_geometry = old;
-            return Err(error);
-        }
+        let mut config = self.config.lock().map_err(lock_error)?;
+        let old = config.popup_geometry;
+        let mut next = config.clone();
+        next.popup_geometry = geometry;
+        self.write_config(&next)?;
+        *config = next;
         Ok(old)
     }
 
     fn status(&self) -> Result<DesktopIntegrationStatus, String> {
-        let config = self.config.lock().map_err(lock_error)?;
+        let config = self.config.lock().map_err(lock_error)?.clone();
+        let screenshot_key = parse_shortcut(&config.screenshot.shortcut)
+            .map(|parsed| parsed.labwc_key)
+            .unwrap_or_default();
         Ok(DesktopIntegrationStatus {
             resident_enabled: config.resident_enabled,
             autostart_enabled: config.autostart_enabled,
             autostart_registered: self.autostart_path.is_file(),
             global_shortcut: config.global_shortcut.clone(),
-            global_shortcut_registered: self.shortcut_registered(&config.global_shortcut),
+            global_shortcut_registered: self.shortcut_registered(
+                &parse_shortcut(&config.global_shortcut)
+                    .map(|parsed| parsed.labwc_key)
+                    .unwrap_or_default(),
+            ),
+            screenshot: ScreenshotStatus {
+                enabled: config.screenshot.enabled,
+                shortcut: config.screenshot.shortcut.clone(),
+                prtsc_compat: config.screenshot.prtsc_compat,
+                shortcut_registered: self.shortcut_registered(&screenshot_key),
+                prtsc_registered: self.shortcut_registered(PRINT_KEY),
+                notice_seen: config.screenshot.notice_seen,
+                provider: crate::screenshot::detected_provider(&config.screenshot.provider).map(str::to_owned),
+                provider_reason: crate::screenshot::provider_reason(&config.screenshot.provider).to_owned(),
+            },
             popup_geometry: config.popup_geometry,
         })
     }
 
     fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&*self.config.lock().map_err(lock_error)?)
+        let config = self.config.lock().map_err(lock_error)?;
+        self.write_config(&config)
+    }
+
+    fn write_config(&self, config: &DesktopIntegrationConfig) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(config)
             .map_err(|error| format!("无法保存桌面集成设置：{error}"))?;
         atomic_write(&self.config_path, &bytes)
             .map_err(|error| format!("无法保存桌面集成设置：{error}"))
@@ -338,32 +440,38 @@ impl DesktopIntegrationState {
 
     fn reconcile_shortcut(&self) -> Result<(), String> {
         let config = self.config.lock().map_err(lock_error)?.clone();
-        if config.resident_enabled {
-            self.apply_shortcut(&config.global_shortcut)
-        } else {
+        if managed_bindings(&config)?.is_empty() {
             self.remove_shortcut()
+        } else {
+            self.apply_shortcuts(&config)
         }
     }
 
-    fn apply_shortcut(&self, shortcut: &str) -> Result<(), String> {
-        let labwc_key = parse_shortcut(shortcut)?.labwc_key;
+    fn apply_shortcuts(&self, config: &DesktopIntegrationConfig) -> Result<(), String> {
+        let bindings = managed_bindings(config)?;
         let original = fs::read(&self.labwc_config_path)
             .map_err(|error| format!("无法读取 labwc 快捷键配置：{error}"))?;
         let source = String::from_utf8(original.clone())
             .map_err(|error| format!("labwc 快捷键配置不是有效 UTF-8：{error}"))?;
-        let unmanaged = remove_managed_shortcut(&source)?;
-        if find_keybinds(&unmanaged)
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&labwc_key))
-        {
-            return Err(format!("快捷键 {shortcut} 已被系统占用"));
+        let mut unmanaged = remove_managed_shortcut(&source)?;
+        if config.screenshot.enabled && config.screenshot.prtsc_compat {
+            unmanaged = suspend_print_bindings(&unmanaged)?;
         }
+        let existing = find_keybinds(&unmanaged);
+        let bindings = filter_occupied_bindings(bindings, &existing)?;
         let updated = insert_managed_shortcut(
             &unmanaged,
-            &labwc_key,
+            &bindings,
             &desktop_exec(&self.executable, self.runtime_profile.as_deref()),
         )?;
         self.write_and_reload_shortcut(&original, updated.as_bytes())
+    }
+
+    /// 退出时撤销受管快捷键并恢复原 Print 绑定；崩溃场景仍由下次启动的 reconcile 兜底。
+    pub fn shutdown(&self) {
+        if let Err(error) = self.remove_shortcut() {
+            log::warn!("desktop.shortcut_restore_on_exit_failed error={error}");
+        }
     }
 
     fn remove_shortcut(&self) -> Result<(), String> {
@@ -396,10 +504,7 @@ impl DesktopIntegrationState {
         Ok(())
     }
 
-    fn shortcut_registered(&self, shortcut: &str) -> bool {
-        let Ok(parsed) = parse_shortcut(shortcut) else {
-            return false;
-        };
+    fn shortcut_registered(&self, labwc_key: &str) -> bool {
         fs::read_to_string(&self.labwc_config_path)
             .ok()
             .is_some_and(|source| {
@@ -407,10 +512,31 @@ impl DesktopIntegrationState {
                     block.is_some_and(|block| {
                         find_keybinds(block)
                             .iter()
-                            .any(|key| key.eq_ignore_ascii_case(&parsed.labwc_key))
+                            .any(|key| key.eq_ignore_ascii_case(labwc_key))
                     })
                 })
             })
+    }
+
+    fn update_config<F>(&self, mutate: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut DesktopIntegrationConfig) -> Result<(), String>,
+    {
+        let old = self.config.lock().map_err(lock_error)?.clone();
+        let mutated = {
+            let mut config = self.config.lock().map_err(lock_error)?;
+            mutate(&mut config)
+        };
+        if let Err(error) = mutated {
+            *self.config.lock().map_err(lock_error)? = old;
+            return Err(error);
+        }
+        if let Err(error) = self.reconcile_shortcut().and_then(|_| self.save()) {
+            *self.config.lock().map_err(lock_error)? = old;
+            let _ = self.reconcile_shortcut();
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -488,16 +614,69 @@ pub fn desktop_integration_set_global_shortcut(
     state: tauri::State<'_, DesktopIntegrationState>,
 ) -> Result<DesktopIntegrationStatus, String> {
     let shortcut = parse_shortcut(&shortcut)?.display;
-    let old = state.config.lock().map_err(lock_error)?.clone();
-    if old.resident_enabled {
-        state.apply_shortcut(&shortcut)?;
+    state.update_config(|config| {
+        config.global_shortcut = shortcut;
+        Ok(())
+    })?;
+    state.status()
+}
+
+#[tauri::command]
+pub fn desktop_integration_set_screenshot(
+    window: WebviewWindow,
+    enabled: bool,
+    shortcut: String,
+    prtsc_compat: bool,
+    app: AppHandle,
+    state: tauri::State<'_, DesktopIntegrationState>,
+) -> Result<DesktopIntegrationStatus, String> {
+    ensure_main_window(window.label())?;
+    let shortcut = parse_shortcut(&shortcut)?.display;
+    state.update_config(|config| {
+        config.screenshot.enabled = enabled;
+        config.screenshot.shortcut = shortcut;
+        config.screenshot.prtsc_compat = prtsc_compat;
+        Ok(())
+    })?;
+    if !enabled {
+        // 设置已落盘生效；残留草稿清不掉只记日志，不能把它当成设置失败让前端回滚。
+        if let Err(error) = app.state::<crate::screenshot::commands::ScreenshotInbox>().clear() {
+            log::error!("screenshot.inbox_clear_failed error={error}");
+        }
     }
-    state.config.lock().map_err(lock_error)?.global_shortcut = shortcut;
-    if let Err(error) = state.save() {
-        *state.config.lock().map_err(lock_error)? = old;
-        let _ = state.reconcile_shortcut();
-        return Err(error);
+    app.emit("screenshot-settings-changed", serde_json::json!({ "enabled": enabled }))
+        .map_err(|error| error.to_string())?;
+    state.status()
+}
+
+/// 截图设置只信任主窗口；隐私说明在主窗口和语音浮窗都可能展示。
+fn ensure_main_window(label: &str) -> Result<(), String> {
+    if label == "main" {
+        Ok(())
+    } else {
+        Err("截图隐私设置只能由主窗口修改".to_owned())
     }
+}
+
+fn ensure_screenshot_notice_window(label: &str) -> Result<(), String> {
+    if matches!(label, "main" | "voice-overlay") {
+        Ok(())
+    } else {
+        Err("截图隐私说明只能由主窗口或语音浮窗确认".to_owned())
+    }
+}
+
+/// 首次隐私说明只弹一次；确认后写进配置，换设备或重置配置才会再出现。
+#[tauri::command]
+pub fn desktop_integration_ack_screenshot_notice(
+    window: WebviewWindow,
+    state: tauri::State<'_, DesktopIntegrationState>,
+) -> Result<DesktopIntegrationStatus, String> {
+    ensure_screenshot_notice_window(window.label())?;
+    state.update_config(|config| {
+        config.screenshot.notice_seen = true;
+        Ok(())
+    })?;
     state.status()
 }
 
@@ -511,6 +690,9 @@ pub fn desktop_integration_set_popup_geometry(
     app: AppHandle,
     state: tauri::State<'_, DesktopIntegrationState>,
 ) -> Result<DesktopIntegrationStatus, String> {
+    let _guard = crate::voice_overlay::window_control_lock()
+        .lock()
+        .map_err(|_| "语音窗口控制器不可用".to_owned())?;
     let geometry = PopupGeometryPreference {
         screen_index,
         width,
@@ -520,11 +702,21 @@ pub fn desktop_integration_set_popup_geometry(
     };
     let old = state.replace_popup_geometry(geometry)?;
     let controller = app.state::<crate::status_popup::StatusPopupController>();
-    if let Err(error) = controller.apply_saved_geometry(&app) {
-        let _ = state.replace_popup_geometry(old);
+    if let Err(error) = controller
+        .apply_saved_geometry(&app)
+        .and_then(|_| crate::voice_overlay::apply_saved_overlay_geometry(&app))
+    {
+        state
+            .replace_popup_geometry(old)
+            .map_err(|rollback| format!("{error}；恢复旧配置失败：{rollback}"))?;
         let _ = controller.apply_saved_geometry(&app);
+        let _ = crate::voice_overlay::apply_saved_overlay_geometry(&app);
         return Err(error);
     }
+    let _ = app.emit(
+        "desktop-integration-geometry-changed",
+        serde_json::json!({ "popupGeometry": state.popup_geometry() }),
+    );
     state.status()
 }
 
@@ -535,6 +727,11 @@ pub fn started_in_background() -> bool {
 /// 本次进程是否由全局快捷键拉起（冷启动路径）。
 pub fn started_for_voice_listen() -> bool {
     std::env::args_os().any(|arg| arg == VOICE_LISTEN_ARG)
+}
+
+/// 本次进程是否由截图快捷键拉起（冷启动路径）。
+pub fn started_for_screenshot() -> bool {
+    std::env::args_os().any(|arg| arg == SCREENSHOT_ARG)
 }
 
 /// 二次实例转发的 `argv` 里是否带全局快捷键参数。
@@ -549,6 +746,8 @@ pub(crate) enum SingleInstanceAction {
     OpenMainWindow,
     /// 全局快捷键：打开语音浮窗并立即开始一次录音。
     StartVoiceListen,
+    /// 全局快捷键：选区截图，成功后打开浮窗显示草稿。
+    CaptureScreenshot,
 }
 
 /// 解析"二次实例启动"的命令行参数，决定应执行的单实例激活动作。
@@ -559,6 +758,9 @@ pub(crate) fn single_instance_request(args: &[String]) -> SingleInstanceAction {
     // Background startup must never surface UI, even if extra flags are forwarded.
     if args.iter().any(|arg| arg == "--background") {
         return SingleInstanceAction::Ignore;
+    }
+    if args.iter().any(|arg| arg == SCREENSHOT_ARG) {
+        return SingleInstanceAction::CaptureScreenshot;
     }
     if requests_voice_listen(args) {
         return SingleInstanceAction::StartVoiceListen;
@@ -589,6 +791,9 @@ pub fn forward_voice_listen_to_running_instance() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn start_voice_listen_shortcut_listener(app: AppHandle) {
+    if !crate::input_policy::VOICE_INPUT_ENABLED {
+        return;
+    }
     if VOICE_LISTEN_LISTENER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -747,7 +952,7 @@ fn managed_shortcut_block(source: &str) -> Result<Option<&str>, String> {
 
 fn remove_managed_shortcut(source: &str) -> Result<String, String> {
     let Some(block) = managed_shortcut_block(source)? else {
-        return Ok(source.to_owned());
+        return restore_print_bindings(source);
     };
     let block_start = block.as_ptr() as usize - source.as_ptr() as usize;
     let line_start = source[..block_start]
@@ -759,20 +964,123 @@ fn remove_managed_shortcut(source: &str) -> Result<String, String> {
         .map_or(source.len(), |index| marker_end + index + 1);
     let mut result = source.to_owned();
     result.replace_range(line_start..line_end, "");
+    restore_print_bindings(&result)
+}
+
+// 原键位留在原位置的注释中，恢复时不覆盖期间其它配置变更。
+fn suspend_print_bindings(source: &str) -> Result<String, String> {
+    let mut result = String::new();
+    let mut remaining = source;
+    while let Some(start) = remaining.find('<') {
+        result.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        if remaining.starts_with("<!--") {
+            let end = remaining.find("-->").ok_or("labwc 配置有未关闭的注释")? + 3;
+            result.push_str(&remaining[..end]);
+            remaining = &remaining[end..];
+            continue;
+        }
+        if remaining.starts_with("<keybind") {
+            let end = remaining.find('>').ok_or("labwc 配置有未关闭的键位")? + 1;
+            if xml_attribute(&remaining[..end], "key").is_some_and(|key| key.eq_ignore_ascii_case(PRINT_KEY)) {
+                let close = if remaining[..end].ends_with("/>") { end } else {
+                    remaining.find("</keybind>").ok_or("Print 键位缺少关闭标签")? + "</keybind>".len()
+                };
+                let encoded: String = remaining[..close].as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+                result.push_str(&format!("{PRINT_BACKUP_START}{encoded} -->"));
+                remaining = &remaining[close..];
+                continue;
+            }
+        }
+        result.push('<');
+        remaining = &remaining[1..];
+    }
+    result.push_str(remaining);
     Ok(result)
 }
 
-fn insert_managed_shortcut(source: &str, labwc_key: &str, exec: &str) -> Result<String, String> {
+fn restore_print_bindings(source: &str) -> Result<String, String> {
+    let mut result = String::new();
+    let mut remaining = source;
+    while let Some(start) = remaining.find(PRINT_BACKUP_START) {
+        result.push_str(&remaining[..start]);
+        remaining = &remaining[start + PRINT_BACKUP_START.len()..];
+        let end = remaining.find(" -->").ok_or("Print 快捷键备份不完整")?;
+        let encoded = &remaining[..end];
+        if encoded.len() % 2 != 0 || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Print 快捷键备份已损坏".to_owned());
+        }
+        let bytes = (0..encoded.len()).step_by(2).map(|offset| u8::from_str_radix(&encoded[offset..offset + 2], 16).map_err(|_| "Print 快捷键备份已损坏".to_owned())).collect::<Result<Vec<_>, _>>()?;
+        result.push_str(&String::from_utf8(bytes).map_err(|_| "Print 快捷键备份不是 UTF-8")?);
+        remaining = &remaining[end + 4..];
+    }
+    result.push_str(remaining);
+    Ok(result)
+}
+
+/// 当前该占用的全局快捷键：`(展示名, labwc 键位, 启动参数)`。
+///
+/// 语音与截图各一条，Print 只作为截图的兼容别名。没驻留就一条都不写：
+/// 进程不在时按快捷键只能冷启动，行为与"打开应用"没区别。
+fn managed_bindings(
+    config: &DesktopIntegrationConfig,
+) -> Result<Vec<(String, String, String)>, String> {
+    let mut bindings = Vec::new();
+    if !config.resident_enabled {
+        return Ok(bindings);
+    }
+    if config.screenshot.enabled {
+        let screenshot = parse_shortcut(&config.screenshot.shortcut)?;
+        bindings.push((
+            screenshot.display,
+            screenshot.labwc_key,
+            SCREENSHOT_ARG.to_owned(),
+        ));
+        if config.screenshot.prtsc_compat {
+            bindings.push((PRINT_KEY.to_owned(), PRINT_KEY.to_owned(), SCREENSHOT_ARG.to_owned()));
+        }
+    }
+    Ok(bindings)
+}
+
+/// 外部占用的截图键只跳过该截图绑定，不能连带阻止语音快捷键注册。
+fn filter_occupied_bindings(
+    bindings: Vec<(String, String, String)>,
+    existing: &[String],
+) -> Result<Vec<(String, String, String)>, String> {
+    let mut accepted = Vec::new();
+    for (display, labwc_key, arg) in bindings {
+        if existing.iter().any(|key| key.eq_ignore_ascii_case(&labwc_key)) {
+            if arg == VOICE_LISTEN_ARG {
+                return Err(format!("快捷键 {display} 已被系统占用"));
+            }
+            log::warn!("shortcut.occupied screenshot={display} key={labwc_key}");
+            continue;
+        }
+        accepted.push((display, labwc_key, arg));
+    }
+    Ok(accepted)
+}
+
+fn insert_managed_shortcut(
+    source: &str,
+    bindings: &[(String, String, String)],
+    exec: &str,
+) -> Result<String, String> {
     let closing_tag = source
         .rfind("</keyboard>")
         .ok_or_else(|| "labwc 配置缺少 </keyboard>".to_owned())?;
     let insert_at = source[..closing_tag]
         .rfind('\n')
         .map_or(closing_tag, |index| index + 1);
-    let command = xml_text(&format!("{exec} {VOICE_LISTEN_ARG}"));
-    let block = format!(
-        "    {SHORTCUT_BLOCK_START}\n    <keybind key=\"{labwc_key}\">\n      <action name=\"Execute\">\n        <command>{command}</command>\n      </action>\n    </keybind>\n    {SHORTCUT_BLOCK_END}\n"
-    );
+    let mut block = format!("    {SHORTCUT_BLOCK_START}\n");
+    for (_, labwc_key, arg) in bindings {
+        let command = xml_attribute_value(&format!("{exec} {arg}"));
+        block.push_str(&format!(
+            "    <keybind key=\"{labwc_key}\">\n      <action name=\"Execute\" command=\"{command}\" />\n    </keybind>\n"
+        ));
+    }
+    block.push_str(&format!("    {SHORTCUT_BLOCK_END}\n"));
     let mut updated = source.to_owned();
     updated.insert_str(insert_at, &block);
     Ok(updated)
@@ -821,11 +1129,11 @@ fn xml_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     Some(&value[..end])
 }
 
-fn xml_text(value: &str) -> String {
+fn xml_attribute_value(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn reload_labwc() -> Result<(), String> {
@@ -885,6 +1193,98 @@ fn lock_error<T>(_: std::sync::PoisonError<T>) -> String {
 mod tests {
     use super::*;
 
+    fn geometry_test_state(root: &Path) -> DesktopIntegrationState {
+        DesktopIntegrationState {
+            config_path: root.join(CONFIG_FILE),
+            autostart_path: root.join(AUTOSTART_FILE),
+            labwc_config_path: root.join("rc.xml"),
+            executable: PathBuf::from("/opt/bibit/bin/bibit-gui"),
+            runtime_profile: None,
+            config: Mutex::new(DesktopIntegrationConfig::default()),
+        }
+    }
+
+    #[test]
+    fn overlay_geometry_persists_size_ball_and_offset_together() {
+        let root = tempfile::tempdir().unwrap();
+        let state = geometry_test_state(root.path());
+        let ball = VoiceBallPreference {
+            right_margin: 190,
+            bottom_margin: 210,
+            ..VoiceBallPreference::default()
+        };
+        let overlay = VoiceOverlayPreference {
+            offset_x: -200,
+            offset_y: -350,
+        };
+        let popup = state
+            .persist_overlay_geometry(600, 800, ball, overlay)
+            .unwrap();
+        assert_eq!((popup.width, popup.height), (600, 800));
+        assert_eq!(state.overlay_preferences().unwrap(), (popup, ball, overlay));
+        let saved: DesktopIntegrationConfig =
+            serde_json::from_slice(&fs::read(&state.config_path).unwrap()).unwrap();
+        assert_eq!(
+            (saved.popup_geometry, saved.voice_ball, saved.voice_overlay),
+            (popup, ball, overlay)
+        );
+        assert_eq!(saved.global_shortcut, DEFAULT_GLOBAL_SHORTCUT);
+        assert!(saved.resident_enabled);
+    }
+
+    #[test]
+    fn overlay_geometry_save_failure_preserves_all_memory_and_file_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let state = geometry_test_state(root.path());
+        state.save().unwrap();
+        let old = state.overlay_preferences().unwrap();
+        let bytes = fs::read(&state.config_path).unwrap();
+        fs::create_dir(state.config_path.with_extension("tmp")).unwrap();
+        assert!(state
+            .persist_overlay_geometry(
+                500,
+                700,
+                VoiceBallPreference {
+                    right_margin: 100,
+                    bottom_margin: 200,
+                    ..old.1
+                },
+                VoiceOverlayPreference {
+                    offset_x: -100,
+                    offset_y: -200
+                }
+            )
+            .is_err());
+        assert_eq!(state.overlay_preferences().unwrap(), old);
+        assert_eq!(fs::read(&state.config_path).unwrap(), bytes);
+        assert!(state
+            .replace_popup_geometry(PopupGeometryPreference {
+                width: 500,
+                ..old.0
+            })
+            .is_err());
+        assert_eq!(state.overlay_preferences().unwrap(), old);
+        assert_eq!(fs::read(&state.config_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn voice_ball_live_position_survives_failed_save() {
+        let root = tempfile::tempdir().unwrap();
+        let state = geometry_test_state(root.path());
+        state.save().unwrap();
+        let bytes = fs::read(&state.config_path).unwrap();
+        let moved = VoiceBallPreference {
+            right_margin: 277,
+            bottom_margin: 398,
+            ..state.voice_ball()
+        };
+        state.update_voice_ball(moved, false).unwrap();
+        fs::create_dir(state.config_path.with_extension("tmp")).unwrap();
+        assert!(state.update_voice_ball(moved, true).is_err());
+        assert_eq!(state.voice_ball(), moved);
+        assert_eq!(fs::read(&state.config_path).unwrap(), bytes);
+    }
+
     #[test]
     fn defaults_enable_resident_and_autostart() {
         let config = DesktopIntegrationConfig::default();
@@ -940,6 +1340,35 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_privacy_commands_only_accept_trusted_windows() {
+        assert!(ensure_main_window("main").is_ok());
+        for label in ["voice-overlay", "status-popup", "voice-ball"] {
+            assert!(ensure_main_window(label).is_err());
+        }
+        for label in ["main", "voice-overlay"] {
+            assert!(ensure_screenshot_notice_window(label).is_ok());
+        }
+        for label in ["status-popup", "voice-ball"] {
+            assert!(ensure_screenshot_notice_window(label).is_err());
+        }
+    }
+
+    #[test]
+    fn shutdown_is_idempotent_without_labwc_config() {
+        let root = tempfile::tempdir().unwrap();
+        let state = DesktopIntegrationState {
+            config_path: root.path().join(CONFIG_FILE),
+            autostart_path: root.path().join("autostart").join(AUTOSTART_FILE),
+            labwc_config_path: root.path().join("labwc/rc.xml"),
+            executable: PathBuf::from("/opt/bibit/bin/bibit-gui"),
+            runtime_profile: None,
+            config: Mutex::new(DesktopIntegrationConfig::default()),
+        };
+        state.shutdown();
+        state.shutdown();
+    }
+
+    #[test]
     fn shortcut_parser_normalizes_supported_combinations() {
         assert_eq!(
             parse_shortcut(" shift + win + b ").unwrap(),
@@ -957,14 +1386,108 @@ mod tests {
     #[test]
     fn managed_shortcut_replaces_only_bibit_block() {
         let source = "<labwc_config>\n  <keyboard>\n    <keybind key=\"W-p\"><action name=\"Execute\"/></keybind>\n  </keyboard>\n</labwc_config>\n";
-        let with_bibit = insert_managed_shortcut(source, "W-b", "\"/opt/BiBit\"").unwrap();
+        let bindings = vec![("Super+B".to_owned(), "W-b".to_owned(), VOICE_LISTEN_ARG.to_owned())];
+        let with_bibit = insert_managed_shortcut(source, &bindings, "\"/opt/BiBit\"").unwrap();
         assert!(with_bibit.contains(SHORTCUT_BLOCK_START));
         assert!(with_bibit.contains("<keybind key=\"W-b\">"));
         assert!(with_bibit.contains(&format!(
-            "<command>\"/opt/BiBit\" {VOICE_LISTEN_ARG}</command>"
+            "<action name=\"Execute\" command=\"&quot;/opt/BiBit&quot; {VOICE_LISTEN_ARG}\" />"
         )));
         assert_eq!(find_keybinds(&with_bibit), vec!["W-p", "W-b"]);
         assert_eq!(remove_managed_shortcut(&with_bibit).unwrap(), source);
+    }
+
+    #[test]
+    fn screenshot_and_print_share_the_managed_block() {
+        let source = "<labwc_config>\n  <keyboard>\n  </keyboard>\n</labwc_config>\n";
+        let bindings = vec![
+            ("Super+B".to_owned(), "W-b".to_owned(), VOICE_LISTEN_ARG.to_owned()),
+            ("Super+Shift+S".to_owned(), "W-S-s".to_owned(), SCREENSHOT_ARG.to_owned()),
+            (PRINT_KEY.to_owned(), PRINT_KEY.to_owned(), SCREENSHOT_ARG.to_owned()),
+        ];
+        let with_bibit = insert_managed_shortcut(source, &bindings, "\"/opt/BiBit\"").unwrap();
+        assert_eq!(find_keybinds(&with_bibit), vec!["W-b", "W-S-s", "Print"]);
+        assert!(with_bibit.contains(&format!(
+            "<action name=\"Execute\" command=\"&quot;/opt/BiBit&quot; {SCREENSHOT_ARG}\" />"
+        )));
+        assert_eq!(remove_managed_shortcut(&with_bibit).unwrap(), source);
+    }
+
+    #[test]
+    fn print_takeover_restores_exact_binding_and_preserves_new_edits() {
+        let source = "<keyboard>\n  <!-- <keybind key='Print'/> -->\n  <keybind key='Print'><action name='Execute'><command>截图 --region</command></action></keybind>\n  <keybind key=\"print\"/>\n</keyboard>\n";
+        let suspended = suspend_print_bindings(source).unwrap();
+        assert_eq!(find_keybinds(&suspended), Vec::<String>::new());
+        let changed = suspended.replace("</keyboard>", "  <keybind key='W-x'/>\n</keyboard>");
+        assert_eq!(restore_print_bindings(&changed).unwrap(), source.replace("</keyboard>", "  <keybind key='W-x'/>\n</keyboard>"));
+        assert_eq!(restore_print_bindings(&suspended).unwrap(), source);
+        assert!(restore_print_bindings("<!-- bibit-print-backup:xyz -->").is_err());
+    }
+
+    #[test]
+    fn screenshot_apply_and_remove_restores_exact_print_binding() {
+        let source = "<keyboard>\n  <keybind key='Print'><action name='Execute'><command>spectacle</command></action></keybind>\n  <keybind key='W-x'/>\n</keyboard>\n";
+        let mut config = DesktopIntegrationConfig::default();
+        config.screenshot.prtsc_compat = true;
+        let bindings = managed_bindings(&config).unwrap();
+        let suspended = suspend_print_bindings(source).unwrap();
+        let managed = insert_managed_shortcut(&suspended, &bindings, "\"/opt/BiBit\"").unwrap();
+        assert!(managed.contains(SHORTCUT_BLOCK_START));
+        assert_eq!(remove_managed_shortcut(&managed).unwrap(), source);
+    }
+
+    #[test]
+    fn occupied_screenshot_binding_does_not_block_voice_binding() {
+        let bindings = vec![
+            ("Super+B".to_owned(), "W-b".to_owned(), VOICE_LISTEN_ARG.to_owned()),
+            ("Super+Shift+S".to_owned(), "W-S-s".to_owned(), SCREENSHOT_ARG.to_owned()),
+            (PRINT_KEY.to_owned(), PRINT_KEY.to_owned(), SCREENSHOT_ARG.to_owned()),
+        ];
+        let accepted = filter_occupied_bindings(bindings.clone(), &["W-S-s".to_owned(), "Print".to_owned()]).unwrap();
+        assert_eq!(accepted, vec![bindings[0].clone()]);
+        assert!(filter_occupied_bindings(bindings, &["W-b".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn keyboard_only_screenshot_can_reuse_the_retired_voice_shortcut() {
+        let mut config = DesktopIntegrationConfig::default();
+        config.screenshot.shortcut = config.global_shortcut.clone();
+        let bindings = managed_bindings(&config).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].2, SCREENSHOT_ARG);
+        config.global_shortcut = "invalid legacy voice preference".to_owned();
+        assert_eq!(managed_bindings(&config).unwrap(), bindings);
+    }
+
+    #[test]
+    fn managed_bindings_follow_resident_and_screenshot_switches() {
+        let mut config = DesktopIntegrationConfig::default();
+        assert_eq!(
+            managed_bindings(&config)
+                .unwrap()
+                .iter()
+                .map(|(_, key, argument)| (key.as_str(), argument.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("W-S-s", "--screenshot-region")]
+        );
+        config.screenshot.prtsc_compat = true;
+        assert_eq!(
+            managed_bindings(&config).unwrap().iter()
+                .map(|(_, key, argument)| (key.as_str(), argument.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("W-S-s", "--screenshot-region"), ("Print", "--screenshot-region")]
+        );
+        config.screenshot.enabled = false;
+        assert_eq!(
+            managed_bindings(&config)
+                .unwrap()
+                .iter()
+                .map(|(_, key, argument)| (key.as_str(), argument.as_str()))
+                .collect::<Vec<_>>(),
+            Vec::<(&str, &str)>::new()
+        );
+        config.resident_enabled = false;
+        assert!(managed_bindings(&config).unwrap().is_empty());
     }
 
     #[test]
@@ -1010,6 +1533,18 @@ mod tests {
         assert_eq!(
             single_instance_request(&[executable.clone(), VOICE_LISTEN_ARG.to_owned()]),
             SingleInstanceAction::StartVoiceListen
+        );
+        assert_eq!(
+            single_instance_request(&[executable.clone(), SCREENSHOT_ARG.to_owned()]),
+            SingleInstanceAction::CaptureScreenshot
+        );
+        assert_eq!(
+            single_instance_request(&[
+                executable.clone(),
+                "--background".to_owned(),
+                SCREENSHOT_ARG.to_owned()
+            ]),
+            SingleInstanceAction::Ignore
         );
         // 未知 flag 时回退为打开主窗口。
         assert_eq!(

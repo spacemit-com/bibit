@@ -24,7 +24,7 @@ import {
   desktopMainConversationRegistry,
   type ConversationContributionRegistry,
 } from './contributionRegistry'
-import { BuiltinPermissionPresenter } from './BuiltinPermissionPresenter'
+import { BuiltinPermissionPresenter, isTimeConfirmation } from './BuiltinPermissionPresenter'
 import { unwrapFeatureModule } from '@/features/host/loadFeatureModule'
 import { registerFeatureLocales } from '@/i18n/setup'
 import { useTranslation } from '@/i18n/react-i18next-compat'
@@ -208,8 +208,9 @@ export function PermissionPresenterHost({
   }, [identityKey, timeoutMs, scheduleTimeout, cancelTimeout, deny, manageLifecycle])
 
   const selectedPresenter = presenter ?? registry.getPermissionPresenter()
+  const timeConfirmation = isTimeConfirmation(request)
   const Custom = useMemo(() => {
-    if (!enableCustomPresenter || !selectedPresenter) return null
+    if (timeConfirmation || !enableCustomPresenter || !selectedPresenter) return null
     return lazy(async () => {
       const module: FeatureModuleV1 = unwrapFeatureModule(
         await selectedPresenter.load()
@@ -222,7 +223,7 @@ export function PermissionPresenterHost({
       if (!renderer) throw new Error('Permission presenter is missing')
       return { default: renderer }
     })
-  }, [enableCustomPresenter, selectedPresenter])
+  }, [enableCustomPresenter, selectedPresenter, timeConfirmation])
 
   const presenterProps: PermissionPresenterProps = {
     request,

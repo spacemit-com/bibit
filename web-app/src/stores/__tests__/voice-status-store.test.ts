@@ -6,6 +6,7 @@ import {
   isVoiceTransportError,
   noteVoiceSwitchTimeout,
   projectVoiceServiceState,
+  recordVoiceStatus,
   SWITCH_TIMEOUT_MS,
   useVoiceStatusStore,
   type VoiceStatus,
@@ -38,6 +39,16 @@ describe('projectVoiceServiceState', () => {
     expect(
       projectVoiceServiceState({ status: { ...ready, asr_loaded: false }, offline: false })
     ).toBe('loading-models')
+  })
+
+  it('reports resource contention separately from loading and clears it on recovery', () => {
+    const blocked = { ...ready, asr_loaded: false,
+      asr_backend: { phase: 'blocked', resource_busy: true } }
+    expect(projectVoiceServiceState({ status: blocked, offline: false })).toBe('resource-busy')
+    expect(projectVoiceServiceState({ status: ready, offline: false })).toBe('ready')
+    expect(projectVoiceServiceState({ status: { ...blocked, asr: false }, offline: false })).toBe('asr-disabled')
+    expect(projectVoiceServiceState({ status: { ...blocked,
+      asr_backend: { phase: 'blocked', resource_busy: false } }, offline: false })).toBe('asr-unavailable')
   })
 
   it('reports microphone trouble once models are loaded but audio is not ready', () => {
@@ -270,5 +281,53 @@ describe('recognition engine switching', () => {
     expect(useVoiceStatusStore.getState().switching?.target).toBe('sensevoice')
     applyVoiceEvent({ event: 'status', ...ready, asr_model_type: 'sensevoice' })
     expect(useVoiceStatusStore.getState().switching).toBeNull()
+  })
+})
+
+describe('Gateway managed recognition status', () => {
+  const gatewayReady = {
+    ...ready,
+    asr_model_type: 'vendor/custom-asr-v2',
+    asr_model_managed_by: 'gateway',
+    asr_backend: { phase: 'ready' },
+  }
+
+  it('projects a connected Voice with a blocked Gateway as gateway-unavailable', () => {
+    expect(projectVoiceServiceState({
+      status: { ...gatewayReady, asr_loaded: false, asr_backend: { phase: 'blocked' } },
+      offline: false,
+    })).toBe('gateway-unavailable')
+  })
+
+  it('does not let a legacy model-switched event replace Gateway truth', () => {
+    recordVoiceStatus(gatewayReady)
+    applyVoiceEvent({ event: 'model_switched', to: 'sensevoice' })
+    expect(useVoiceStatusStore.getState().status?.asr_model_type).toBe('vendor/custom-asr-v2')
+  })
+
+  it('does not resurrect Gateway readiness from a legacy model event', () => {
+    recordVoiceStatus({
+      ...gatewayReady,
+      asr_model_type: '',
+      asr_loaded: false,
+      asr_backend: { phase: 'blocked' },
+    })
+    applyVoiceEvent({ event: 'model_switched', to: 'sensevoice' })
+    expect(useVoiceStatusStore.getState().status?.asr_model_type).toBe('')
+    expect(useVoiceStatusStore.getState().status?.asr_loaded).toBe(false)
+  })
+
+  it('keeps language persistence failures visible across Gateway status broadcasts', () => {
+    recordVoiceStatus(gatewayReady)
+    applyVoiceEvent({ event: 'error', code: 'LANGUAGE_PERSIST_FAILED', message: 'disk full' })
+    applyVoiceEvent({ event: 'status', ...gatewayReady })
+    expect(useVoiceStatusStore.getState().switchError?.code).toBe('LANGUAGE_PERSIST_FAILED')
+  })
+
+  it('ignores legacy switching targets when the model is managed by Gateway', () => {
+    recordVoiceStatus(gatewayReady)
+    applyVoiceEvent({ event: 'model_switching', to: 'sensevoice' })
+    expect(useVoiceStatusStore.getState().switching).toBeNull()
+    expect(useVoiceStatusStore.getState().status?.asr_model_type).toBe('vendor/custom-asr-v2')
   })
 })

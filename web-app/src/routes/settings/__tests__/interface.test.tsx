@@ -72,6 +72,14 @@ describe('Interface Settings Route', () => {
     expect(screen.getByText('Settings')).toBeInTheDocument()
   })
 
+  it('describes automatic chat titles in user-facing language', () => {
+    const Component = InterfaceRoute.component as React.ComponentType
+    render(<Component />)
+
+    expect(screen.getByText('Automatically title new chats')).toBeInTheDocument()
+    expect(screen.getByText('Create a title for each new chat. When off, new chats keep the default title until you rename them.')).toBeInTheDocument()
+  })
+
   it('should render interface controls', () => {
     const Component = InterfaceRoute.component as React.ComponentType
     render(<Component />)

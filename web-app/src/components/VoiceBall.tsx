@@ -1,7 +1,9 @@
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { useTranslation } from '@/i18n/react-i18next-compat'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+
+type BallPosition = { rightMargin: number; bottomMargin: number; revision: number }
 
 const DRAG_THRESHOLD = 4
 
@@ -9,7 +11,7 @@ const DRAG_THRESHOLD = 4
 // 再被 open_main_window 内部隐藏，看起来闪一下。等待窗口取系统双击时长的下限。
 const DOUBLE_TAP_MS = 250
 
-// 悬浮球活在一个整屏透明 webview 里（见 src-tauri/src/voice_overlay.rs）：SpacemiT K3 实测
+// 悬浮球活在一个整屏透明 webview 里（见 src-tauri/src/voice_overlay.rs）：K3DEB1 实测
 // WebKit 在这个平台上合成一帧要 ~16ms（整屏 buffer 每帧分配/释放，PowerVR 的 defer-free
 // 线程还要为释放页清零），所以任何常驻 60fps 动画都等于常态烧掉约半个到一整个核——
 // 主线程被占满，主窗口的流式正文就只能一格一格往外跳。
@@ -18,6 +20,11 @@ const IDLE_BEAT_MS = 12_000
 const LOOK_EVERY_BEATS = 3
 const THINKING_STEP_MS = 250
 const THINKING_STEPS = 8
+// audio_level 跟采集缓冲走，每秒上百条；透明球窗每出一帧都要重合成整屏，所以按
+// ~18fps 采样最新音量，且只有档位真的变了才提交一次渲染。
+const LEVEL_SAMPLE_MS = 55
+// 服务端停发（会话收尾卡住/断连）时让高度自己落回基准，不把上一帧永久冻住。
+const LEVEL_STALE_MS = 400
 
 // 视线目标循环。空串 = 居中（base 规则没有 transform）。
 const LOOK_CYCLE = ['', 'is-look-top-left', 'is-look-right'] as const
@@ -106,30 +113,17 @@ const WAVE_TIER_Y: readonly (readonly number[])[] = [
   [83, 173], // Tier 5: 上下各 5 行（11点高）
 ]
 
-// 借鉴 LiveKit 的人声包络公式（自然元音辅音起伏 + 说话短暂停顿断句）
-// 静音或断句停顿期间：全为 0（即 4 根柱子均保持仅 1 行基准小圆点）
-function getSimulatedLevels(time: number): [number, number, number, number] {
-  const pauseGate = Math.sin(time * 0.9)
-  if (pauseGate < -0.25) {
-    // 停顿断句 / 静音无声：全部回落到 0，每一条都只有 1 行圆点
-    return [0, 0, 0, 0]
-  }
+// 竖条纹高度直接由服务端 `audio_level` 的实时音量驱动（0..1，见 bibit-voice
+// pipeline.cpp 的 Listening 分支）。每根柱子权重不同，同一个音量下也有高低起伏，
+// 但柱子本身不再自己走一套固定循环——静音时只留基准行，说话时随音量起伏。
+// 每根柱子的灵敏度略有不同：同一个音量下也有高低错落，满音量时各自顶到最高档。
+const BAR_GAINS = [1, 0.95, 0.8, 0.9] as const
 
-  const envelope = (pauseGate + 0.25) / 1.25
-  const pulse = Math.abs(Math.sin(time * 3.2))
-  const energy = envelope * (0.2 + 0.8 * pulse)
-
-  const f1 = Math.sin(time * 4.1) * 0.5 + 0.5
-  const f2 = Math.sin(time * 5.0 + 1.0) * 0.5 + 0.5
-  const f3 = Math.cos(time * 3.7 + 2.0) * 0.5 + 0.5
-  const f4 = Math.sin(time * 4.6 + 0.5) * 0.5 + 0.5
-
-  return [
-    Math.min(3, Math.max(0, Math.round(f1 * 3.4 * energy))),
-    Math.min(5, Math.max(0, Math.round(f2 * 5.4 * energy))),
-    Math.min(2, Math.max(0, Math.round(f3 * 2.4 * energy))),
-    Math.min(4, Math.max(0, Math.round(f4 * 4.4 * energy))),
-  ]
+function levelsFromVolume(volume: number): [number, number, number, number] {
+  const energy = Math.pow(Math.min(1, Math.max(0, volume)), 0.85)
+  return WAVE_BARS.map((bar, i) =>
+    Math.min(bar.maxTier, Math.max(0, Math.round(energy * BAR_GAINS[i] * bar.maxTier)))
+  ) as [number, number, number, number]
 }
 
 function renderWaveBar(bar: (typeof WAVE_BARS)[number], activeTier: number) {
@@ -158,9 +152,10 @@ function renderWaveBar(bar: (typeof WAVE_BARS)[number], activeTier: number) {
   )
 }
 
-const showVoiceOverlay = () => {
+// 产品球走键盘快速对话；IPC 名称沿用 show_voice_overlay（原生侧固定 keyboard 模式）。
+const showQuickChat = () => {
   void invoke('show_voice_overlay').catch((error) => {
-    console.error('无法打开语音输入弹窗', error)
+    console.error('无法打开快速对话浮窗', error)
   })
 }
 
@@ -180,6 +175,11 @@ export interface VoiceBallProps {
   embedded?: boolean
   onActivate?: () => void
   label?: string
+  /**
+   * 产品悬浮球只负责打开键盘快速对话。为 true 时球保留待机外观、拖动和点击行为，
+   * 但不订阅语音状态 / 音频事件，也不会渲染聆听音波——迟到的语音事件同样无效。
+   */
+  keyboardOnly?: boolean
 }
 
 export function VoiceBall({
@@ -190,9 +190,11 @@ export function VoiceBall({
   embedded = false,
   onActivate,
   label,
+  keyboardOnly = false,
 }: VoiceBallProps = {}) {
   const { t } = useTranslation()
-  const ballLabel = label ?? t('chat:openVoiceInput')
+  const voiceEnabled = !keyboardOnly
+  const ballLabel = label ?? t('common:statusPopup.openQuickChat')
   const appWindow = useMemo(() => {
     try {
       return getCurrentWebviewWindow()
@@ -204,6 +206,11 @@ export function VoiceBall({
   // 全屏透明窗口方案：球在窗口内用 CSS transform 定位，窗口本身不动。
   // 拖动收尾统一走 finishDrag()：实测 WebKit 松手时投递的是 pointercancel 而非 pointerup，
   // 位移必须存在 ref 里，取消路径才拿得到整段拖动距离。
+  const frame = useRef<HTMLDivElement>(null)
+  const layoutSequence = useRef(0)
+  const layoutRevision = useRef(-1)
+  const pendingPositionSave = useRef(false)
+  const [revision, setRevision] = useState(-1)
   const pressPoint = useRef<{ x: number; y: number } | null>(null)
   const dragging = useRef(false)
   const dragDelta = useRef({ x: 0, y: 0 })
@@ -214,13 +221,70 @@ export function VoiceBall({
   const ballMarginsRef = useRef({ right: 16, bottom: 16 })
   const [ballMargins, setBallMargins] = useState(ballMarginsRef.current)
   const [surfaceVisible, setSurfaceVisible] = useState(true)
-  const applyMargins = (right: number, bottom: number) => {
+  const applyMargins = useCallback((right: number, bottom: number) => {
     ballMarginsRef.current = { right, bottom }
     setBallMargins({ right, bottom })
-  }
+  }, [])
+  const applyRevision = useCallback((nextRevision: number) => {
+    if (!Number.isFinite(nextRevision) || nextRevision < layoutRevision.current) return false
+    layoutRevision.current = nextRevision
+    setRevision(nextRevision)
+    return true
+  }, [])
+  const applyPosition = useCallback((position: BallPosition) => {
+    if (!applyRevision(position?.revision)) return
+    applyMargins(position.rightMargin, position.bottomMargin)
+  }, [applyMargins, applyRevision])
+
+  useLayoutEffect(() => {
+    if (embedded || !surfaceVisible || revision < 0) return
+    let disposed = false
+    let scheduled = 0
+    const report = () => {
+      scheduled = 0
+      if (disposed || dragging.current || !frame.current) return
+      const rect = frame.current.getBoundingClientRect()
+      const viewport = window.visualViewport
+      const viewportWidth = viewport?.width ?? window.innerWidth
+      const viewportHeight = viewport?.height ?? window.innerHeight
+      if (rect.width <= 0 || rect.height <= 0 || viewportWidth <= 0 || viewportHeight <= 0) return
+      const persist = pendingPositionSave.current
+      const margins = { ...ballMarginsRef.current }
+      void invoke<boolean>('sync_voice_ball_geometry', {
+        layout: {
+          revision, sequence: ++layoutSequence.current,
+          x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+          viewportWidth, viewportHeight,
+          rightMargin: margins.right, bottomMargin: margins.bottom,
+          persist,
+        },
+      }).then(accepted => {
+        if (accepted && persist && margins.right === ballMarginsRef.current.right && margins.bottom === ballMarginsRef.current.bottom) {
+          pendingPositionSave.current = false
+        }
+      }).catch((error: unknown) => console.error('无法同步悬浮球布局或保存位置', error))
+    }
+    const schedule = () => {
+      if (!scheduled) scheduled = requestAnimationFrame(report)
+    }
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : undefined
+    if (frame.current) observer?.observe(frame.current)
+    observer?.observe(document.documentElement)
+    window.addEventListener('resize', schedule)
+    window.visualViewport?.addEventListener('resize', schedule)
+    schedule()
+    return () => {
+      disposed = true
+      cancelAnimationFrame(scheduled)
+      observer?.disconnect()
+      window.removeEventListener('resize', schedule)
+      window.visualViewport?.removeEventListener('resize', schedule)
+    }
+  }, [embedded, surfaceVisible, revision, ballMargins])
+
   const [isThinking, setIsThinking] = useState(isThinkingProp)
   const [isListening, setIsListening] = useState(isListeningProp)
-  const [simLevels, setSimLevels] = useState<[number, number, number, number]>([0, 0, 0, 0])
+  const [liveLevels, setLiveLevels] = useState<[number, number, number, number]>([0, 0, 0, 0])
   // 待机节拍：只用来触发有限动画，值本身没有视觉含义。
   const [blinkNonce, setBlinkNonce] = useState(1)
   const [lookClass, setLookClass] = useState<string>('')
@@ -235,26 +299,55 @@ export function VoiceBall({
   }, [isListeningProp])
 
   const effectiveMode: VoiceBallMode = useMemo(() => {
+    // 键盘悬浮球没有语音功能：无论 props 或迟到事件传什么，都停在待机外观，
+    // 不会切成聆听音波。
+    if (!voiceEnabled) return 'idle'
     if (modeProp) return modeProp
     if (isListening) return 'listening'
     if (isThinking) return 'thinking'
     return 'idle'
-  }, [modeProp, isListening, isThinking])
+  }, [voiceEnabled, modeProp, isListening, isThinking])
 
-  // 仅在录音态未传入外部音频电平时开启轻量拟真模拟（~18fps，空闲待机时 0 CPU）
+  // 聆听态订阅服务端的实时音量（`audio_level`），用真实包络驱动竖条纹。
+  // 无音量或事件过期时回到基准行。键盘悬浮球不建立这条订阅。
   useEffect(() => {
-    if (effectiveMode !== 'listening' || levelsProp) return
+    if (!voiceEnabled || effectiveMode !== 'listening' || levelsProp) return
 
-    let time = 0
-    const interval = setInterval(() => {
-      time += 0.12
-      setSimLevels(getSimulatedLevels(time))
-    }, 55)
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    let latest: { level: number; at: number } | null = null
+    let lastKey = ''
+    if (typeof appWindow?.listen === 'function') {
+      void appWindow
+        .listen<{ event?: string; level?: number }>('voice-tool-event', (event) => {
+          const payload = event.payload
+          if (disposed || payload?.event !== 'audio_level' || typeof payload.level !== 'number') return
+          latest = { level: payload.level, at: Date.now() }
+        })
+        .then((fn) => {
+          if (disposed) fn()
+          else unlisten = fn
+        })
+        .catch(() => {})
+    }
+    const timer = setInterval(() => {
+      const fresh = latest && Date.now() - latest.at <= LEVEL_STALE_MS ? latest.level : 0
+      const next = levelsFromVolume(fresh)
+      const key = next.join(',')
+      if (key === lastKey) return
+      lastKey = key
+      setLiveLevels(next)
+    }, LEVEL_SAMPLE_MS)
 
-    return () => clearInterval(interval)
-  }, [effectiveMode, levelsProp])
+    return () => {
+      disposed = true
+      unlisten?.()
+      clearInterval(timer)
+      setLiveLevels([0, 0, 0, 0])
+    }
+  }, [appWindow, effectiveMode, levelsProp, voiceEnabled])
 
-  const currentLevels = levelsProp ?? simLevels
+  const currentLevels = levelsProp ?? liveLevels
 
   // 待机：每拍眨一次眼，每 LOOK_EVERY_BEATS 拍挪一次视线。拍与拍之间不出帧。
   useEffect(() => {
@@ -285,6 +378,8 @@ export function VoiceBall({
   }, [effectiveMode])
 
   useEffect(() => {
+    // 键盘悬浮球不订阅任何语音状态事件；自定义事件也不应再切换出聆听/思考态。
+    if (!voiceEnabled || typeof appWindow?.listen !== 'function') return
     let unlistenThinking: (() => void) | undefined
     let unlistenListening: (() => void) | undefined
 
@@ -333,34 +428,46 @@ export function VoiceBall({
       window.removeEventListener('voice-ball-thinking', handleCustomThinking)
       window.removeEventListener('voice-ball-listening', handleCustomListening)
     }
-  }, [appWindow])
+  }, [appWindow, voiceEnabled])
 
   useEffect(() => {
     if (embedded) return
     // 后端会在浮窗被拖走后把球挪到新位置（球跟浮窗走），球窗口是常驻的、挂载时只读一次，
     // 所以要听后端推过来的落点。
+    let disposed = false
     let unlistenMargins: (() => void) | undefined
-    void invoke<[number, number]>('get_voice_ball_position')
-      .then(([right, bottom]) => applyMargins(right, bottom))
+    let unlistenMeasure: (() => void) | undefined
+    void invoke<BallPosition>('get_voice_ball_position')
+      .then(position => { if (!disposed) applyPosition(position) })
       .catch((error: unknown) => console.error('无法读取悬浮球位置', error))
     if (typeof appWindow?.listen === 'function') {
       void appWindow
-        .listen<{ rightMargin?: number; bottomMargin?: number }>(
+        .listen<BallPosition>(
           'voice-ball:set-margins',
           (event) => {
             const { rightMargin, bottomMargin } = event.payload ?? {}
             if (typeof rightMargin === 'number' && typeof bottomMargin === 'number') {
-              applyMargins(rightMargin, bottomMargin)
+              applyPosition(event.payload)
             }
           }
         )
         .then((fn) => {
-          unlistenMargins = fn
+          if (disposed) fn()
+          else unlistenMargins = fn
         })
         .catch(() => {})
     }
-    return () => unlistenMargins?.()
-  }, [appWindow, embedded])
+    if (typeof appWindow?.listen === 'function') {
+      void appWindow.listen<BallPosition>('voice-ball:measure', event => applyRevision(event.payload?.revision))
+        .then(fn => { if (disposed) fn(); else unlistenMeasure = fn })
+        .catch(console.error)
+    }
+    return () => {
+      disposed = true
+      unlistenMargins?.()
+      unlistenMeasure?.()
+    }
+  }, [appWindow, embedded, applyPosition, applyRevision])
 
   useEffect(() => {
     if (embedded || typeof appWindow?.listen !== 'function') return
@@ -376,15 +483,15 @@ export function VoiceBall({
         }))
       }))
     }
-    const shown = ({ payload }: { payload: { rightMargin: number; bottomMargin: number } }) => {
+    const shown = ({ payload }: { payload: BallPosition }) => {
       if (typeof payload?.rightMargin !== 'number' || typeof payload?.bottomMargin !== 'number') return
-      applyMargins(payload.rightMargin, payload.bottomMargin)
+      applyPosition(payload)
       setSurfaceVisible(true)
     }
     void appWindow.listen('voice-ball-hidden', hidden)
       .then(fn => disposed ? fn() : unlisteners.push(fn))
       .catch(console.error)
-    void appWindow.listen<{ rightMargin: number; bottomMargin: number }>('voice-ball-shown', shown)
+    void appWindow.listen<BallPosition>('voice-ball-shown', shown)
       .then(fn => disposed ? fn() : unlisteners.push(fn))
       .catch(console.error)
     return () => {
@@ -392,9 +499,9 @@ export function VoiceBall({
       unlisteners.forEach(fn => fn())
       frames.forEach(cancelAnimationFrame)
     }
-  }, [appWindow, embedded])
+  }, [appWindow, embedded, applyPosition])
 
-  const activate = onActivate ?? showVoiceOverlay
+  const activate = onActivate ?? showQuickChat
 
   const handlePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return
@@ -418,7 +525,7 @@ export function VoiceBall({
   }
 
   // 拖动收尾：pointerup 与 pointercancel 共用。
-  // 取消不再丢弃位移——否则球会弹回原处且位置不落盘（SpacemiT K3 实测复现）。
+  // 取消不再丢弃位移——否则球会弹回原处且位置不落盘（K3DEB1 实测复现）。
   const finishDrag = () => {
     const delta = dragDelta.current
     const wasDragging = dragging.current
@@ -432,9 +539,8 @@ export function VoiceBall({
     const base = ballMarginsRef.current
     const nextRight = Math.max(0, Math.round(base.right - delta.x))
     const nextBottom = Math.max(0, Math.round(base.bottom - delta.y))
+    pendingPositionSave.current = true
     applyMargins(nextRight, nextBottom)
-    void invoke('update_voice_ball_position', { rightMargin: nextRight, bottomMargin: nextBottom })
-      .catch((error: unknown) => console.error('无法保存悬浮球位置', error))
   }
 
   const cancelPendingSingleTap = () => {
@@ -514,6 +620,7 @@ export function VoiceBall({
       className={`voice-ball-trigger group ${embedded ? 'h-full w-full focus-visible:ring-2 focus-visible:ring-[#7bff47]' : ''} touch-none select-none border-0 p-0 focus-visible:outline-none`}
     >
       <div
+        ref={frame}
         className={`voice-ball-frame ${embedded ? '' : 'rounded-full group-focus-visible:ring-2 group-focus-visible:ring-[#7bff47]'}`}
         // 独立球窗口：窗口本身不动，球用绝对定位 + margin 定位。
         // 内嵌（浮窗 composer）：按槽位铺满，写死 96px 会溢出到输入框和发送按钮上。

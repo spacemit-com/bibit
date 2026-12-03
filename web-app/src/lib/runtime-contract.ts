@@ -231,7 +231,11 @@ export type RuntimeCapabilities = {
   sessionSearch?: boolean
 }
 
-export type SessionAttachmentRef = { resourceId: string }
+export type SessionAttachmentRef = {
+  filePath: string
+  fileName?: string
+  fileType?: string
+}
 
 export type RuntimeDescriptor = {
   id: RuntimeId
@@ -261,6 +265,8 @@ export type RuntimeAgent = {
   origin?: string
   name: string
   zhName: string
+  /** Runtime `name_en` 的用户可见英文名称。 */
+  enName?: string
   model?: unknown
   available: boolean
   unavailableReason: string
@@ -1260,20 +1266,36 @@ export function parsePermissionDecisionReceipt(
   }
 }
 
+/** Localized user-facing summary; the Runtime payload is left intact for diagnostics. */
+export function runtimeErrorSummary(code: RuntimeErrorCode): string {
+  const key = `trace:diagnostic.${code}`
+  const translated = i18n.t(key)
+  return translated === key ? i18n.t('common:runtimeCommandFailed') : translated
+}
+
+/** Accept only allowlisted codes, never opaque transport text, for UI summaries. */
+export function getRuntimeErrorCode(value: unknown): RuntimeErrorCode | undefined {
+  const explicit = value !== null && typeof value === 'object' && 'code' in value ? value.code : undefined
+  const text = typeof value === 'string' ? value : value instanceof Error ? value.message : undefined
+  return runtimeErrorCodes.find(code => explicit === code || (explicit === undefined && text?.startsWith(`${code}:`)))
+}
+
 export function formatRuntimeCommandError(value: unknown): string {
-  if (typeof value === 'string') return value
-  if (value instanceof Error) return value.message
+  if (typeof value === 'string' || value instanceof Error) {
+    const message = typeof value === 'string' ? value : value.message
+    const code = runtimeErrorCodes.find((candidate) => message.startsWith(`${candidate}:`))
+    return code ? runtimeErrorSummary(code) : message
+  }
   try {
-    const error = parseRuntimeError(value, 'runtimeError')
-    return `${error.code}: ${error.message}`
+    return runtimeErrorSummary(parseRuntimeError(value, 'runtimeError').code)
   } catch {
     return i18n.t('common:runtimeCommandFailed')
   }
 }
 
-/** 面向用户的展示：错误码是诊断信息，不该出现在给用户看的提示正文里。 */
+/** User-visible command errors use the same translated summary across surfaces. */
 export function describeRuntimeCommandError(value: unknown): string {
-  return formatRuntimeCommandError(value).replace(/^[a-z][a-z0-9_]*:\s*/, '')
+  return formatRuntimeCommandError(value)
 }
 
 export function isTerminalRuntimeEvent(event: RuntimeEvent): boolean {

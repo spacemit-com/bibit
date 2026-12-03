@@ -86,8 +86,6 @@ const SettingsMenu = ({
     },
   ]
 
-  const integrationSettings: typeof coreSettings = []
-
   const renderFeatureSetting = (menu: FeatureSettingsNavigationItem) => {
     const Icon = getFeatureIcon(menu.iconKey)
     const translated = menu.titleKey ? t(menu.titleKey) : menu.title
@@ -194,31 +192,6 @@ const SettingsMenu = ({
             </div>
           )}
 
-          {/* Integrations section */}
-          <div className="mt-4">
-            <span className="px-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              {t('common:integrations')}
-              <span className="text-[11px] capitalize ml-2 font-medium px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-600 dark:text-blue-400">
-                {t('common:experimental')}
-              </span>
-            </span>
-            <div
-              className="mt-1 flex flex-col gap-1"
-              data-testid="integration-settings-navigation"
-            >
-              {integrationSettings.map((menu) => (
-                <Link
-                  key={menu.title}
-                  to={menu.route}
-                  className="flex items-center gap-2 px-2 py-1 cursor-pointer hover:dark:bg-secondary/60 hover:bg-secondary rounded-sm [&.active]:dark:bg-secondary/80 [&.active]:bg-secondary"
-                >
-                  <menu.icon size={18} className="shrink-0 text-muted-foreground" />
-                  <span>{t(menu.title)}</span>
-                </Link>
-              ))}
-              {featureSettingsByGroup.integrations.map(renderFeatureSetting)}
-            </div>
-          </div>
         </div>
       </div>
     </>

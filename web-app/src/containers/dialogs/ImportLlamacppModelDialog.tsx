@@ -469,8 +469,6 @@ export const ImportLlamacppModelDialog = ({
         description: t('common:importModel.importedDescription', { name: modelName }),
       })
 
-      // Reset form and close dialog
-      resetForm()
       setOpen(false)
       onSuccess?.(modelName)
     } catch (error) {
@@ -505,7 +503,7 @@ export const ImportLlamacppModelDialog = ({
   const handleOpenChange = (newOpen: boolean) => {
     if (!importing) {
       setOpen(newOpen)
-      if (!newOpen) {
+      if (newOpen) {
         resetForm()
       }
     }

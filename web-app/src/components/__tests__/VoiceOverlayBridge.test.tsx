@@ -555,4 +555,76 @@ describe('VoiceOverlayBridge', () => {
     await emit({ event: 'wake_triggered', session_id: 900004 })
     await waitFor(() => expect(h.cancelRun).toHaveBeenCalledWith('thread-current', expect.anything(), undefined, true))
   })
+  it('原生拒绝会话选择时保留识别正文，不导航或标记ready', async () => {
+    const fallback = h.invoke.getMockImplementation()!
+    h.invoke.mockImplementation((name, ...args) => name === 'conversation_select_session'
+      ? Promise.reject(new Error('会话已删除')) : fallback(name, ...args))
+    const view = render(<VoiceOverlayBridge />)
+    act(() => useVoiceInputStore.setState({ pending: [
+      { id: 'selection-rejected', sessionId: 'deleted', text: '保留这条语音' },
+    ] }))
+    await waitFor(() => expect(useVoiceInputStore.getState().failure).toEqual({ kind: 'send', text: '保留这条语音' }))
+    expect(useVoiceInputStore.getState().readyId).toBeUndefined()
+    expect(h.navigate).not.toHaveBeenCalled()
+    expect(emittedCommands()).not.toContain('show_voice_overlay')
+    view.unmount()
+  })
+
+  it.each([
+    { name: 'BibitEdgeAssistant', sessionId: 1000001 },
+    { name: 'BibitEdgeAssistant-Legacy', sessionId: 1000002 },
+  ])('defaults a new voice session to $name even when knowledge is listed first', async ({ name, sessionId }) => {
+    h.runtimeEnabled = true
+    h.currentThreadId = undefined
+    const normal = h.invoke.getMockImplementation()!
+    h.invoke.mockImplementation((command, ...args) => command === 'runtime_agents_list'
+      ? Promise.resolve([
+        { id: 'knowledge-id', name: 'SpacemitKnowledgeAssistant', origin: 'system', available: true },
+        { id: 'edge-id', name, origin: 'system', available: true },
+      ])
+      : normal(command, ...args))
+    render(<VoiceOverlayBridge />)
+    await waitFor(() => expect(h.emitEvent).toBeDefined())
+    await emit({ event: 'wake_triggered', session_id: sessionId })
+    await emit({ event: 'asr_final', session_id: sessionId, text: '使用端侧助手' })
+    await waitFor(() => expect(useVoiceInputStore.getState().pending).toHaveLength(1))
+    expect(h.createThread).toHaveBeenCalledWith(
+      { id: 'edge-id', provider: 'runtime' }, expect.any(String), false, 'target-a'
+    )
+    expect(useVoiceInputStore.getState().pending[0]).toEqual(expect.objectContaining({
+      sessionId: 'thread-created', text: '使用端侧助手',
+    }))
+  })
+
+  it.each([
+    {
+      description: 'the edge assistant is unavailable', sessionId: 1000003,
+      agents: [
+        { id: 'knowledge-id', name: 'SpacemitKnowledgeAssistant', origin: 'system', available: true },
+        { id: 'edge-id', name: 'BibitEdgeAssistant', origin: 'system', available: false },
+      ],
+    },
+    {
+      description: 'multiple experts need an explicit choice', sessionId: 1000004,
+      agents: [
+        { id: 'expert-a', name: 'ExpertA', origin: 'system', available: true },
+        { id: 'expert-b', name: 'ExpertB', origin: 'user', available: true },
+      ],
+    },
+  ])('does not silently create a voice session with another expert when $description', async ({ agents, sessionId }) => {
+    h.runtimeEnabled = true
+    h.currentThreadId = undefined
+    useVoiceInputStore.setState({ failure: null })
+    const normal = h.invoke.getMockImplementation()!
+    h.invoke.mockImplementation((command, ...args) => command === 'runtime_agents_list'
+      ? Promise.resolve(agents) : normal(command, ...args))
+    render(<VoiceOverlayBridge />)
+    await waitFor(() => expect(h.emitEvent).toBeDefined())
+    const text = `保留语音 ${sessionId}`
+    await emit({ event: 'wake_triggered', session_id: sessionId })
+    await emit({ event: 'asr_final', session_id: sessionId, text })
+    await waitFor(() => expect(useVoiceInputStore.getState().failure).toEqual({ kind: 'send', text }))
+    expect(h.createThread).not.toHaveBeenCalled()
+    expect(useVoiceInputStore.getState().pending).toEqual([])
+  })
 })

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { mockDialogAnimation, finishDialogAnimation } from '@/test/dialogAnimation'
 import ErrorDialog from '../dialogs/ErrorDialog'
 import { useAppState } from '@/hooks/useAppState'
 
@@ -28,9 +29,33 @@ describe('ErrorDialog', () => {
   })
 
   afterEach(() => {
-    useAppState.setState({
+    vi.restoreAllMocks()
+    act(() => useAppState.setState({
       errorMessage: undefined,
+    }))
+  })
+
+  it('保留退场内容，同时立即清除全局错误并展示后续新错误', () => {
+    mockDialogAnimation()
+    useAppState.setState({
+      errorMessage: { title: 'MCP startup failed', subtitle: 'Check settings', message: 'Original details' },
     })
+    render(<ErrorDialog />)
+    const dialog = screen.getByRole('dialog')
+    const content = dialog.textContent
+
+    fireEvent.click(screen.getByText('Cancel'))
+
+    expect(useAppState.getState().errorMessage).toBeUndefined()
+    expect(dialog).toHaveAttribute('data-state', 'closed')
+    expect(dialog.textContent).toBe(content)
+    finishDialogAnimation(dialog)
+    expect(dialog).not.toBeInTheDocument()
+
+    act(() => useAppState.getState().setErrorMessage({ message: 'New details', subtitle: 'Try again' }))
+    expect(screen.getByText('New details')).toBeInTheDocument()
+    expect(screen.queryByText('Original details')).not.toBeInTheDocument()
+    expect(screen.getByText('Something went wrong')).toBeInTheDocument()
   })
 
   it('renders the dialog when there is an error message', () => {

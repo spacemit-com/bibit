@@ -14,12 +14,14 @@ import {
 } from '@tabler/icons-react'
 import { useThreads } from '@/hooks/useThreads'
 import { useSessionSearch, type SessionSearchHit } from '@/hooks/useSessionSearch'
+import { useDialogContent } from '@/hooks/useDialogContent'
 import { localStorageKey } from '@/constants/localStorage'
 import { useTranslation } from '@/i18n/react-i18next-compat'
 import { cn } from '@/lib/utils'
 import { VisuallyHidden } from '@radix-ui/react-visually-hidden'
 
 const MAX_RECENT_SEARCHES = 5
+const EMPTY_RECENT_SEARCHES: Thread[] = []
 
 interface SearchDialogProps {
   open: boolean
@@ -38,7 +40,8 @@ export function SearchDialog({ open, onOpenChange }: SearchDialogProps) {
   const threads = useThreads((state) => state.threads)
   const getFilteredThreads = useThreads((state) => state.getFilteredThreads)
   // 标题命中是本地即时结果，正文命中来自 Runtime；两者在同一个列表里分组展示。
-  const contentSearch = useSessionSearch(searchQuery, open)
+  const liveContentSearch = useSessionSearch(searchQuery, open)
+  const contentSearch = useDialogContent(open ? liveContentSearch : null) ?? liveContentSearch
 
   // Focus input when dialog opens
   useEffect(() => {
@@ -52,7 +55,7 @@ export function SearchDialog({ open, onOpenChange }: SearchDialogProps) {
   }, [open])
 
   // Load recent searches from localStorage
-  const recentSearches = useMemo(() => {
+  const liveRecentSearches = useMemo(() => {
     if (!open) return []
 
     const stored = localStorage.getItem(localStorageKey.recentSearches)
@@ -69,6 +72,7 @@ export function SearchDialog({ open, onOpenChange }: SearchDialogProps) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, threads, recentVersion])
+  const recentSearches = useDialogContent(open ? liveRecentSearches : null) ?? EMPTY_RECENT_SEARCHES
 
   const handleClearRecent = (e: React.MouseEvent) => {
     e.preventDefault()
@@ -78,7 +82,6 @@ export function SearchDialog({ open, onOpenChange }: SearchDialogProps) {
   }
 
   const handleClose = () => {
-    setSearchQuery('')
     onOpenChange(false)
   }
 

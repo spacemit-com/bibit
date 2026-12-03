@@ -1,30 +1,27 @@
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { invoke } from '@tauri-apps/api/core'
 import type { PointerEvent as ReactPointerEvent } from 'react'
+import { toast } from 'sonner'
+import { nativeErrorDetail } from '@/lib/text-language'
+import i18n from '@/i18n/setup'
 import {
   currentWindowSurface,
-  VOICE_OVERLAY_HEIGHT,
-  VOICE_OVERLAY_MOVED_EVENT,
-  VOICE_OVERLAY_WIDTH,
+  VOICE_OVERLAY_GEOMETRY_EVENT,
+  VOICE_OVERLAY_CANCEL_EVENT,
+  adjustVoiceOverlayGeometry,
+  type VoiceOverlayGeometry,
+  type OverlayDragDirection,
 } from '@/lib/window-surface'
 
 // @tauri-apps/api declares ResizeDirection locally but doesn't export it.
-type ResizeDirection =
-  | 'East'
-  | 'North'
-  | 'NorthEast'
-  | 'NorthWest'
-  | 'South'
-  | 'SouthEast'
-  | 'SouthWest'
-  | 'West'
+type ResizeDirection = Exclude<OverlayDragDirection, 'Move'>
 
 /**
  * Invisible edge/corner grips that restore window resizing for a borderless
  * window. A decorations:false window on Wayland has no compositor-drawn resize
  * handles, so each grip forwards to the compositor's interactive resize.
  */
-const GRIP = 'fixed z-[60]'
+const GRIP = 'absolute z-[60] touch-none'
 const EDGE = 4
 const CORNER = 16
 
@@ -37,7 +34,7 @@ type PopupGeometry = {
 }
 
 type PopupGeometryStatus = { popupGeometry: PopupGeometry }
-type PopupDrag = ResizeDirection | 'Move'
+type PopupDrag = OverlayDragDirection
 
 const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, Math.round(value)))
@@ -100,95 +97,117 @@ export const startPopupGeometryDrag = (
   window.addEventListener('pointerup', finish, { once: true })
 }
 
-/**
- * 语音浮窗标题栏拖动。窗口是整屏透明 surface（和悬浮球同一套），所以拖动动的是内容框：
- * 框先本地挪（窗口不动 → clientX 参考系稳定，零 IPC 往返），松手再把整段位移交给后端，
- * 由后端折算成「相对悬浮球的偏移」落盘并夹进可用区，回一个最终落点。
- * 不能用 data-tauri-drag-region：那是发起原生移动，抓取带来的失焦会被浮窗当成
- * 「用户点到别处」而隐藏自己。
- */
-// eslint-disable-next-line react-refresh/only-export-components
-export const startVoiceOverlayDrag = (event: ReactPointerEvent<HTMLElement>) => {
+const startVoiceOverlayGeometryDrag = (
+  event: ReactPointerEvent<HTMLElement>, direction: OverlayDragDirection,
+) => {
   if (event.button !== 0) return
-  if ((event.target as HTMLElement).closest('button, a, input, [role="menuitem"]')) {
-    return
-  }
-  // 标题栏不该选中文字（tauri 的 drag-region 也是这么做的）。
+  if (direction === 'Move' &&
+    (event.target as HTMLElement).closest('button, a, input, textarea, [role="menuitem"]')) return
+  const node = document.querySelector<HTMLElement>('[data-window-surface-shell="voice-overlay"]')
+  if (!node?.dataset.overlayWidth) return
   event.preventDefault()
-
-  // Linux 之外没有整屏 surface：窗口本身就是那个小窗，只能走原生移动。
-  if (!IS_LINUX) {
-    void getCurrentWebviewWindow()
-      .startDragging()
-      .catch((error: unknown) => console.error('无法拖动语音输入弹窗', error))
-    return
+  const start: VoiceOverlayGeometry = {
+    revision: Number(node.dataset.overlayRevision),
+    x: Number(node.dataset.overlayX), y: Number(node.dataset.overlayY),
+    width: Number(node.dataset.overlayWidth), height: Number(node.dataset.overlayHeight),
+    usableWidth: Number(node.dataset.usableWidth), usableHeight: Number(node.dataset.usableHeight),
   }
-
-  const node = document.querySelector<HTMLElement>(
-    '[data-window-surface-shell="voice-overlay"]'
-  )
-  if (!node) return
-
-  const startLeft = node.offsetLeft
-  const startTop = node.offsetTop
-  const startX = event.clientX
-  const startY = event.clientY
+  const bounds = node.getBoundingClientRect()
+  if (IS_LINUX && (bounds.width <= 0 || bounds.height <= 0)) return
+  const scaleX = IS_LINUX ? start.width / bounds.width : 1
+  const scaleY = IS_LINUX ? start.height / bounds.height : 1
+  // 非 Linux 的窗口会随几何改变，screen 坐标保持拖拽参考系稳定。
+  const startX = IS_LINUX ? event.clientX : event.screenX
+  const startY = IS_LINUX ? event.clientY : event.screenY
+  let preview = start
+  let pending: VoiceOverlayGeometry | null = null
+  let inFlight: Promise<void> | null = null
+  let failure: unknown
   let settled = false
-  let previewLeft = startLeft
-  let previewTop = startTop
-
-  // 预览就按可用区夹住：surface 本身铺满可用区（实测 1920×1036），窗口尺寸就是边界。
-  // 不夹的话，往屏幕边拖时预览会跟着手越过边界，松手那一刻后端才把落点夹进可用区——
-  // 用户看到的就是「拖完松手又跳回原处」（贴着边每次都会跳）。
-  const limitX = Math.max(window.innerWidth - VOICE_OVERLAY_WIDTH, 0)
-  const limitY = Math.max(window.innerHeight - VOICE_OVERLAY_HEIGHT, 0)
-
-  const place = (x: number, y: number) => {
-    node.style.left = `${x}px`
-    node.style.top = `${y}px`
+  let cancelled = false
+  const pointerId = event.pointerId
+  if (node.setPointerCapture && pointerId !== undefined) node.setPointerCapture(pointerId)
+  const display = (geometry: VoiceOverlayGeometry) => {
+    window.dispatchEvent(new CustomEvent(VOICE_OVERLAY_GEOMETRY_EVENT, { detail: geometry }))
   }
-
+  const args = (geometry: VoiceOverlayGeometry, persist: boolean) => ({
+    x: geometry.x, y: geometry.y, width: geometry.width, height: geometry.height, persist, revision: start.revision,
+  })
+  const flush = () => {
+    if (inFlight) return
+    inFlight = (async () => {
+      while (pending && !cancelled) {
+        const next = pending
+        pending = null
+        try {
+          const geometry = await invoke<VoiceOverlayGeometry>('set_voice_overlay_geometry', args(next, false))
+          if (!cancelled) display(geometry)
+        } catch (error) {
+          failure = error
+          pending = null
+          break
+        }
+      }
+    })().finally(() => { inFlight = null })
+  }
   const onMove = (move: PointerEvent) => {
-    // clientX 是分数像素（指针加速 / 缩放下不是整数），预览和后端一样只收整数。
-    previewLeft = Math.min(Math.max(Math.round(startLeft + (move.clientX - startX)), 0), limitX)
-    previewTop = Math.min(Math.max(Math.round(startTop + (move.clientY - startY)), 0), limitY)
-    place(previewLeft, previewTop)
+    if (settled || failure) return
+    preview = adjustVoiceOverlayGeometry(start, direction,
+      ((IS_LINUX ? move.clientX : move.screenX) - startX) * scaleX,
+      ((IS_LINUX ? move.clientY : move.screenY) - startY) * scaleY)
+    pending = preview
+    flush()
   }
-
-  const finish = () => {
+  const cleanup = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onCancel)
+    if (pointerId !== undefined && node.hasPointerCapture?.(pointerId)) node.releasePointerCapture(pointerId)
+  }
+  const finish = async (cancel: boolean) => {
     if (settled) return
     settled = true
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', finish)
-    window.removeEventListener('pointercancel', finish)
-
-    // 位移按预览位置算：贴边时它已经停在边界上，发出去的位移和用户看到的位置一致，
-    // 松手不会再跳一次。分数像素在 preview 那一步已经取整。
-    const deltaX = previewLeft - startLeft
-    const deltaY = previewTop - startTop
-    if (!deltaX && !deltaY) return
-
-    void invoke<[number, number]>('update_voice_overlay_offset', { deltaX, deltaY })
-      .then(([x, y]) => {
-        place(x, y)
-        window.dispatchEvent(
-          new CustomEvent(VOICE_OVERLAY_MOVED_EVENT, { detail: { x, y } })
-        )
-      })
-      .catch((error: unknown) => {
-        // 后端没落盘就把框放回原处：不能让「看到的位置」和「记住的位置」分叉。
-        console.error('无法移动语音输入弹窗', error)
-        place(startLeft, startTop)
-      })
+    cancelled = cancel
+    cleanup()
+    await inFlight
+    if (cancelled && !cancel) {
+      window.removeEventListener(VOICE_OVERLAY_CANCEL_EVENT, onCancel)
+      return
+    }
+    try {
+      if (failure) throw failure
+      const geometry = cancel
+        ? await invoke<VoiceOverlayGeometry>('cancel_voice_overlay_geometry', { revision: start.revision })
+        : await invoke<VoiceOverlayGeometry>('set_voice_overlay_geometry', args(preview, true))
+      if (node.style.display !== 'none') display(geometry)
+    } catch (error) {
+      try {
+        display(await invoke<VoiceOverlayGeometry>('cancel_voice_overlay_geometry', { revision: start.revision }))
+      } catch (restoreError) { console.error('无法恢复浮窗几何', restoreError) }
+      if (!cancelled) toast.error(i18n.t('common:popupGeometrySaveFailed'), { description: nativeErrorDetail(error) })
+    } finally {
+      window.removeEventListener(VOICE_OVERLAY_CANCEL_EVENT, onCancel)
+    }
   }
-
+  const onUp = (up: PointerEvent) => { onMove(up); void finish(false) }
+  const onCancel = () => { cancelled = true; void finish(true) }
   window.addEventListener('pointermove', onMove)
-  window.addEventListener('pointerup', finish)
-  window.addEventListener('pointercancel', finish)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onCancel)
+  window.addEventListener(VOICE_OVERLAY_CANCEL_EVENT, onCancel)
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export const startVoiceOverlayDrag = (event: ReactPointerEvent<HTMLElement>) => {
+  startVoiceOverlayGeometryDrag(event, 'Move')
 }
 
 const startResize =
   (direction: ResizeDirection) => (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (currentWindowSurface() === 'voice-overlay') {
+      startVoiceOverlayGeometryDrag(event, direction)
+      return
+    }
     if (currentWindowSurface() === 'status-popup') {
       event.preventDefault()
       startPopupGeometryDrag(event, direction)
@@ -202,41 +221,49 @@ export const WindowResizeGrips = () => (
     <div
       className={GRIP}
       style={{ top: 0, left: CORNER, right: CORNER, height: EDGE, cursor: 'ns-resize' }}
+      data-resize-direction="North"
       onPointerDown={startResize('North')}
     />
     <div
       className={GRIP}
       style={{ bottom: 0, left: CORNER, right: CORNER, height: EDGE, cursor: 'ns-resize' }}
+      data-resize-direction="South"
       onPointerDown={startResize('South')}
     />
     <div
       className={GRIP}
       style={{ top: CORNER, bottom: CORNER, left: 0, width: EDGE, cursor: 'ew-resize' }}
+      data-resize-direction="West"
       onPointerDown={startResize('West')}
     />
     <div
       className={GRIP}
       style={{ top: CORNER, bottom: CORNER, right: 0, width: EDGE, cursor: 'ew-resize' }}
+      data-resize-direction="East"
       onPointerDown={startResize('East')}
     />
     <div
       className={GRIP}
       style={{ top: 0, left: 0, width: CORNER, height: CORNER, cursor: 'nwse-resize' }}
+      data-resize-direction="NorthWest"
       onPointerDown={startResize('NorthWest')}
     />
     <div
       className={GRIP}
       style={{ top: 0, right: 0, width: CORNER, height: CORNER, cursor: 'nesw-resize' }}
+      data-resize-direction="NorthEast"
       onPointerDown={startResize('NorthEast')}
     />
     <div
       className={GRIP}
       style={{ bottom: 0, left: 0, width: CORNER, height: CORNER, cursor: 'nesw-resize' }}
+      data-resize-direction="SouthWest"
       onPointerDown={startResize('SouthWest')}
     />
     <div
       className={GRIP}
       style={{ bottom: 0, right: 0, width: CORNER, height: CORNER, cursor: 'nwse-resize' }}
+      data-resize-direction="SouthEast"
       onPointerDown={startResize('SouthEast')}
     />
   </>

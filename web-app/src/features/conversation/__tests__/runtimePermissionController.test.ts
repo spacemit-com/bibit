@@ -4,6 +4,7 @@ import type {
   RuntimeEventEnvelope,
   RuntimePermissionData,
 } from '@/lib/runtime-contract'
+import i18n from '@/i18n/setup'
 import { useConversationAttentionStore } from '../conversationAttentionStore'
 
 const h = vi.hoisted(() => ({ invoke: vi.fn(), emit: vi.fn() }))
@@ -110,6 +111,7 @@ describe('runtimePermissionController', () => {
   })
 
   it('keeps an IPC failure retryable across component lifetimes', async () => {
+    i18n.changeLanguage('en')
     h.invoke.mockRejectedValueOnce({
       code: 'process_exited',
       message: '连接已断开',
@@ -119,11 +121,12 @@ describe('runtimePermissionController', () => {
     await expect(resolveRuntimePermission(data, decision)).rejects.toEqual(
       expect.objectContaining({ code: 'process_exited' })
     )
+    // The rejection still exposes the protocol code; the card uses a localized summary.
     expect(
       useRuntimePermissionController.getState().entries[
         runtimePermissionIdentityKey(data)
       ]
-    ).toMatchObject({ status: 'error', error: 'process_exited: 连接已断开' })
+    ).toMatchObject({ status: 'error', error: 'The runtime process exited unexpectedly.' })
 
     await expect(resolveRuntimePermission(data, decision)).resolves.toEqual(
       receipt

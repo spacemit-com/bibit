@@ -47,6 +47,36 @@ fn runtime_attachment_owner(label: &str, target_id: &str, session_id: &str) -> F
     }
 }
 
+fn runtime_attachment_grant_owner(
+    file_grants: &FeatureFileGrantService,
+    grant_id: &str,
+    label: &str,
+    target_id: &str,
+    session_id: &str,
+) -> Result<FileGrantOwner, FileGrantError> {
+    let owner = runtime_attachment_owner(label, target_id, session_id);
+    match file_grants.grant_direction(
+        grant_id,
+        &owner,
+        RUNTIME_ATTACHMENT_SERVICE_ID,
+        RUNTIME_ATTACHMENT_OPERATION_ID,
+    ) {
+        Ok(_) => Ok(owner),
+        Err(FileGrantError::GrantMismatch) => {
+            // 新会话草稿只能由同一窗口、同一目标消费，不能借用其他会话的授权。
+            let draft_owner = runtime_attachment_owner(label, target_id, "__new-thread__");
+            file_grants.grant_direction(
+                grant_id,
+                &draft_owner,
+                RUNTIME_ATTACHMENT_SERVICE_ID,
+                RUNTIME_ATTACHMENT_OPERATION_ID,
+            )?;
+            Ok(draft_owner)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn runtime_attachment_grant_error(error: FileGrantError) -> RuntimeError {
     let (code, message) = match error {
         FileGrantError::FileSizeLimit => (
@@ -381,172 +411,7 @@ pub async fn runtime_switch(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::{RuntimeErrorCode, RuntimeEvent, RuntimeStatus, RUNTIME_SESSION_ID};
-
-    #[test]
-    fn default_runtime_cwd_is_an_absolute_child_of_data_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let cwd = resolve_runtime_cwd(temp.path()).unwrap();
-        let root = temp.path().canonicalize().unwrap();
-
-        assert!(cwd.is_absolute());
-        assert!(cwd.starts_with(root));
-        assert!(cwd.ends_with("runtime/hermes"));
-    }
-
-    #[test]
-    fn session_request_rejects_webview_cwd() {
-        let value = serde_json::json!({
-            "sessionId": "thread-1",
-            "cwd": "/tmp/outside"
-        });
-
-        assert!(serde_json::from_value::<SessionCreateRequest>(value).is_err());
-    }
-
-    #[test]
-    fn reserved_runtime_session_is_rejected_at_the_command_boundary() {
-        let error = SessionCreateRequest {
-            agent_id: None,
-            session_id: RUNTIME_SESSION_ID.into(),
-            title: None,
-        }
-        .validate()
-        .unwrap_err();
-
-        assert_eq!(error.code, RuntimeErrorCode::SessionConflict);
-    }
-
-    #[test]
-    fn runtime_sink_rejects_oversized_events_before_emitting() {
-        let event = RuntimeEventEnvelope::new_runtime(
-            "epoch-1",
-            0,
-            RuntimeEvent::DiagnosticNotice {
-                level: crate::runtime::DiagnosticLevel::Warning,
-                message: "x".repeat(MAX_EVENT_BYTES),
-            },
-        );
-
-        let error = validate_event_size(&event).unwrap_err();
-        assert_eq!(error.code, RuntimeErrorCode::InternalError);
-        assert_eq!(error.message, "Runtime event exceeds the size limit");
-    }
-
-    #[test]
-    fn runtime_command_errors_keep_structured_code_and_message() {
-        let error = RuntimeError::new(RuntimeErrorCode::HermesNotFound, "Hermes is not installed");
-        let json = serde_json::to_value(&error).unwrap();
-
-        assert_eq!(json["code"], "hermes_not_found");
-        assert_eq!(json["message"], "Hermes is not installed");
-        assert_eq!(json["recoverable"], true);
-    }
-
-    #[tokio::test]
-    async fn session_read_deadline_maps_to_a_recoverable_timeout() {
-        let timeout = read_with_deadline("测试读", Duration::from_millis(1), async {
-            std::future::pending::<Result<u32, RuntimeError>>().await
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(timeout.code, RuntimeErrorCode::ReadTimeout);
-        assert_eq!(timeout.code.code_as_str(), "read_timeout");
-        assert!(timeout.recoverable);
-
-        let value = read_with_deadline("测试读", Duration::from_millis(50), async { Ok(7) })
-            .await
-            .unwrap();
-        assert_eq!(value, 7);
-    }
-
-    #[test]
-    fn runtime_status_and_ack_remain_serializable_for_tauri_commands() {
-        let snapshot = RuntimeSnapshot {
-            runtime_id: "hermes".into(),
-            status: RuntimeStatus::Ready,
-            runtime_epoch: Some("epoch-1".into()),
-            sequence: 2,
-            message: Some("Hermes ready".into()),
-        };
-        let ack = CommandAck {
-            accepted: true,
-            duplicate: false,
-        };
-
-        assert!(serde_json::to_value(snapshot).is_ok());
-        assert!(serde_json::to_value(ack).is_ok());
-    }
-
-    #[test]
-    fn runtime_actions_are_accepted_from_the_main_window_and_voice_overlay() {
-        for label in ["main", "voice-overlay"] {
-            assert!(ensure_interactive_window_surface(label).is_ok());
-        }
-        for label in ["status-popup", "voice-ball", "unknown", ""] {
-            let error = ensure_interactive_window_surface(label).unwrap_err();
-            assert_eq!(error.code, RuntimeErrorCode::InternalError);
-        }
-    }
-
-    #[test]
-    fn runtime_attachment_grant_is_bound_to_window_target_and_session() {
-        let owner = runtime_attachment_owner("main", "target-a", "session-a");
-        assert_ne!(
-            owner,
-            runtime_attachment_owner("status-popup", "target-a", "session-a")
-        );
-        assert_ne!(
-            owner,
-            runtime_attachment_owner("main", "target-b", "session-a")
-        );
-        assert_ne!(
-            owner,
-            runtime_attachment_owner("main", "target-a", "session-b")
-        );
-    }
-
-    #[test]
-    fn mutation_boundary_requires_controller_lease() {
-        let controller = ControllerLeaseManager::default();
-        let error = ensure_controller_held(&controller).unwrap_err();
-        assert_eq!(error.code, RuntimeErrorCode::ControllerRequired);
-    }
-
-    #[test]
-    fn conversation_projection_removes_permission_input() {
-        let event = RuntimeEventEnvelope::new_run(
-            "epoch-1",
-            "thread-1",
-            "run-1",
-            1,
-            RuntimeEvent::PermissionRequested {
-                request: crate::runtime::PermissionRequest {
-                    request_id: "permission-1".into(),
-                    tool_call_id: "tool-1".into(),
-                    title: "Run tool".into(),
-                    description: "Hermes requests a tool".into(),
-                    tool_name: "terminal".into(),
-                    input_summary: Some(serde_json::json!({"authorization": "secret"})),
-                    can_allow_once: true,
-                    can_deny: true,
-                    actions: None,
-                    action_set_digest: None,
-                    has_unsupported_decision: false,
-                    expires_at: "2099-01-01T00:00:00Z".into(),
-                },
-            },
-        );
-
-        let projected = conversation_projection(&event);
-        let RuntimeEvent::PermissionRequested { request } = projected.event else {
-            panic!("expected permission request");
-        };
-        assert!(request.input_summary.is_none());
-    }
-}
+mod tests;
 
 #[tauri::command]
 pub async fn runtime_agents_list(
@@ -558,14 +423,21 @@ pub async fn runtime_agents_list(
 pub async fn runtime_session_delete(
     manager: State<'_, Arc<RuntimeManager>>,
     controller: State<'_, ControllerLeaseManager>,
+    coordinator: State<'_, ConversationCoordinator>,
     session_id: String,
     expected_target_id: Option<String>,
 ) -> Result<CommandAck, RuntimeError> {
     ensure_controller_held(&controller)?;
-    checked_gateway(&manager, expected_target_id.as_deref())
-        .await?
-        .delete_session(&session_id)
-        .await
+    let gateway = checked_gateway(&manager, expected_target_id.as_deref()).await?;
+    let identity = gateway.snapshot().await;
+    let ack = gateway.delete_session(&session_id).await?;
+    coordinator.session_deleted(
+        &session_id,
+        Some(&gateway.target_id()),
+        &identity.runtime_id,
+        identity.runtime_epoch.as_deref().unwrap_or_default(),
+    );
+    Ok(ack)
 }
 #[tauri::command]
 pub async fn runtime_session_clear_context(
@@ -764,6 +636,7 @@ pub async fn runtime_session_submit(
         content: request.content.clone(),
         skill_ids: request.skill_ids.clone(),
         attachments: request.attachments.clone(),
+        request_kind: request.request_kind,
     };
     super::session_pending::persist(&root, &record).map_err(&not_sent)?;
     let result = match gateway.session_submit(request).await {
@@ -822,6 +695,38 @@ pub async fn runtime_session_attachment_select<R: Runtime>(
         .map_err(runtime_attachment_grant_error)
 }
 
+/// 把本次截图登记为会话附件授权：只接受截图根目录内的文件，
+/// 避免前端把任意路径冒充成截图送进会话。
+#[tauri::command]
+pub async fn runtime_session_attachment_grant_screenshot<R: Runtime>(
+    window: WebviewWindow<R>,
+    manager: State<'_, Arc<RuntimeManager>>,
+    file_grants: State<'_, Arc<FeatureFileGrantService>>,
+    session_id: String,
+    expected_target_id: String,
+    path: String,
+) -> Result<PublicFileGrant, RuntimeError> {
+    ensure_interactive_window_surface(window.label())?;
+    checked_gateway(&manager, Some(expected_target_id.as_str())).await?;
+    let path = std::path::PathBuf::from(path);
+    if !crate::screenshot::is_screenshot_path(&path) {
+        return Err(RuntimeError::new(
+            RuntimeErrorCode::SecurityDenied,
+            "只能把本次截图加入会话",
+        ));
+    }
+    file_grants
+        .register_selected_path_with_limit(
+            runtime_attachment_owner(window.label(), &expected_target_id, &session_id),
+            RUNTIME_ATTACHMENT_SERVICE_ID,
+            RUNTIME_ATTACHMENT_OPERATION_ID,
+            FileGrantDirection::Upload,
+            path,
+            Some(RUNTIME_ATTACHMENT_MAX_BYTES),
+        )
+        .map_err(runtime_attachment_grant_error)
+}
+
 #[tauri::command]
 pub async fn runtime_session_attachment_upload<R: Runtime>(
     window: WebviewWindow<R>,
@@ -835,10 +740,18 @@ pub async fn runtime_session_attachment_upload<R: Runtime>(
     ensure_interactive_window_surface(window.label())?;
     ensure_controller_held(&controller)?;
     let gateway = checked_gateway(&manager, Some(expected_target_id.as_str())).await?;
+    let owner = runtime_attachment_grant_owner(
+        &file_grants,
+        &grant_id,
+        window.label(),
+        &expected_target_id,
+        &session_id,
+    )
+    .map_err(runtime_attachment_grant_error)?;
     let staged = file_grants
         .consume_upload(
             &grant_id,
-            &runtime_attachment_owner(window.label(), &expected_target_id, &session_id),
+            &owner,
             RUNTIME_ATTACHMENT_SERVICE_ID,
             RUNTIME_ATTACHMENT_OPERATION_ID,
         )
@@ -853,23 +766,20 @@ pub async fn runtime_session_attachment_upload<R: Runtime>(
 #[tauri::command]
 pub async fn runtime_session_attachment_discard<R: Runtime>(
     window: WebviewWindow<R>,
-    manager: State<'_, Arc<RuntimeManager>>,
     file_grants: State<'_, Arc<FeatureFileGrantService>>,
     session_id: String,
     grant_id: String,
     expected_target_id: String,
 ) -> Result<CommandAck, RuntimeError> {
     ensure_interactive_window_surface(window.label())?;
-    checked_gateway(&manager, Some(expected_target_id.as_str())).await?;
-    let owner = runtime_attachment_owner(window.label(), &expected_target_id, &session_id);
-    file_grants
-        .grant_direction(
-            &grant_id,
-            &owner,
-            RUNTIME_ATTACHMENT_SERVICE_ID,
-            RUNTIME_ATTACHMENT_OPERATION_ID,
-        )
-        .map_err(runtime_attachment_grant_error)?;
+    runtime_attachment_grant_owner(
+        &file_grants,
+        &grant_id,
+        window.label(),
+        &expected_target_id,
+        &session_id,
+    )
+    .map_err(runtime_attachment_grant_error)?;
     file_grants.cleanup_grant(&grant_id);
     Ok(CommandAck {
         accepted: true,
@@ -882,13 +792,13 @@ pub async fn runtime_session_attachment_delete(
     manager: State<'_, Arc<RuntimeManager>>,
     controller: State<'_, ControllerLeaseManager>,
     session_id: String,
-    resource_id: String,
+    file_path: String,
     expected_target_id: String,
 ) -> Result<CommandAck, RuntimeError> {
     ensure_controller_held(&controller)?;
     checked_gateway(&manager, Some(expected_target_id.as_str()))
         .await?
-        .session_attachment_delete(&session_id, &resource_id)
+        .session_attachment_delete(&session_id, &file_path)
         .await?;
     Ok(CommandAck {
         accepted: true,

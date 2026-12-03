@@ -9,6 +9,7 @@ import {
   type HTMLAttributes,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from "react";
 import { type BundledLanguage, codeToHtml, type ShikiTransformer } from "shiki";
@@ -154,7 +155,12 @@ export const CodeBlockCopyButton = ({
   ...props
 }: CodeBlockCopyButtonProps) => {
   const [isCopied, setIsCopied] = useState(false);
+  const resetTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { code } = useContext(CodeBlockContext);
+
+  useEffect(() => () => {
+    if (resetTimeout.current !== null) clearTimeout(resetTimeout.current);
+  }, []);
 
   const copyToClipboard = async () => {
     if (typeof window === "undefined" || !navigator?.clipboard?.writeText) {
@@ -166,7 +172,11 @@ export const CodeBlockCopyButton = ({
       await navigator.clipboard.writeText(code);
       setIsCopied(true);
       onCopy?.();
-      setTimeout(() => setIsCopied(false), timeout);
+      if (resetTimeout.current !== null) clearTimeout(resetTimeout.current);
+      resetTimeout.current = setTimeout(() => {
+        resetTimeout.current = null;
+        setIsCopied(false);
+      }, timeout);
     } catch (error) {
       onError?.(error as Error);
     }

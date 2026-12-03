@@ -15,6 +15,10 @@ const MAX_EVENT_LINE_BYTES: usize = 64 * 1024;
 const EVENT_BUFFER_LIMIT: usize = 32;
 const EVENT_BUFFER_TTL: StdDuration = StdDuration::from_secs(5);
 
+/// 语音服务接受的识别语言（`set_language`）：`auto` 或其中任意几种的逗号列表。
+/// `cmn`/`en-us` 之类的别名由服务端归并，界面只提交规范取值，所以这里不做第二套归并。
+const ASR_LANGUAGES: [&str; 5] = ["zh", "en", "yue", "ja", "ko"];
+
 /// 唤醒流程只驱动"球在听"这一件事。
 ///
 /// "球在想"统一由浮窗里的 VoiceBallBusyBridge 按会话忙碌态下发——它有完整的
@@ -190,7 +194,9 @@ impl VoiceSessionState {
                     || (kind == Some("asr_state")
                         && event.get("state").and_then(Value::as_str) == Some("started")) =>
             {
-                state.generation = state.generation.wrapping_add(1);
+                if kind != Some("asr_state") || state.active != session_id {
+                    state.generation = state.generation.wrapping_add(1);
+                }
                 state.active = session_id;
             }
             Some("listening") => {
@@ -224,6 +230,11 @@ impl VoiceSessionState {
         self.0.lock().ok().and_then(|state| state.snapshot())
     }
 
+    pub(crate) fn input_revision(&self) -> String {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        state.generation.to_string()
+    }
+
     fn is_connection_current(&self, generation: u64) -> bool {
         self.0
             .lock()
@@ -245,11 +256,118 @@ impl VoiceSessionState {
 
     pub async fn cancel_current(&self) -> Result<(), String> {
         let deadline = TokioInstant::now() + COMMAND_TIMEOUT;
-        let Some(snapshot) = self.snapshot() else {
+        self.cancel_current_with_path(socket_path, deadline).await
+    }
+
+    async fn cancel_current_with_path(
+        &self,
+        resolve_path: impl FnOnce() -> Result<PathBuf, String>,
+        deadline: TokioInstant,
+    ) -> Result<(), String> {
+        let (snapshot, generation, connection_generation) = {
+            let state = self.0.lock().map_err(|_| "语音会话状态不可用".to_owned())?;
+            (
+                state.snapshot(),
+                state.generation,
+                state.connection_generation,
+            )
+        };
+        let path = match resolve_path() {
+            Ok(path) => path,
+            Err(_) if snapshot.is_none() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        self.cancel_captured_at(snapshot, generation, connection_generation, &path, deadline)
+        .await
+    }
+
+    async fn cancel_current_at(
+        &self,
+        path: &std::path::Path,
+        deadline: TokioInstant,
+    ) -> Result<(), String> {
+        let (snapshot, generation, connection_generation) = {
+            let state = self.0.lock().map_err(|_| "语音会话状态不可用".to_owned())?;
+            (
+                state.snapshot(),
+                state.generation,
+                state.connection_generation,
+            )
+        };
+        self.cancel_captured_at(snapshot, generation, connection_generation, path, deadline)
+        .await
+    }
+
+    async fn cancel_captured_at(
+        &self,
+        snapshot: Option<VoiceSessionSnapshot>,
+        generation: u64,
+        connection_generation: u64,
+        path: &std::path::Path,
+        deadline: TokioInstant,
+    ) -> Result<(), String> {
+        if let Some(snapshot) = snapshot {
+            return self.cancel_snapshot_at(snapshot, path, deadline).await;
+        }
+        let still_unobserved = || {
+            self.0
+                .lock()
+                .map(|state| {
+                    state.active.is_none()
+                        && state.generation == generation
+                        && state.connection_generation == connection_generation
+                })
+                .unwrap_or(false)
+        };
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let payload = format!("{}\n", json!({"cmd":"get_status","cancel_request_id":request_id}));
+        let stream = socket::connect_until(path, deadline).await?;
+        // 查询与取消共用连接，服务重启后旧快照不能投递到替代实例。
+        let mut connection = socket::EventReader::new(tokio::io::BufReader::new(stream));
+        let Some(status) = socket::command_on(
+            &mut connection,
+            payload.as_bytes(),
+            Reply::CancelSnapshot(&request_id),
+            deadline,
+            still_unobserved,
+        )
+        .await?
+        else {
             return Ok(());
         };
-        self.cancel_snapshot_at(snapshot, &socket_path()?, deadline)
-            .await
+        let idle_cancel = status.get("mode").and_then(Value::as_str) == Some("idle")
+            && status.get("session_cancel").and_then(Value::as_bool) == Some(true);
+        if !idle_cancel && !matches!(
+            status.get("mode").and_then(Value::as_str),
+            Some("listening" | "recognizing")
+        ) {
+            return Ok(());
+        }
+        let Some(session_id) = status
+            .get("session_id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id != 0 || idle_cancel)
+        else {
+            return Ok(());
+        };
+        socket::command_on(
+            &mut connection,
+            cancel_command(session_id).as_bytes(),
+            Reply::Cancelled(session_id),
+            deadline,
+            || {
+                self.0
+                    .lock()
+                    .map(|state| {
+                        state.connection_generation == connection_generation
+                            && (state.active == Some(session_id)
+                                || (state.active.is_none() && state.generation == generation))
+                    })
+                    .unwrap_or(false)
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     async fn cancel_session(&self, expected_session_id: u64) -> Result<(), String> {
@@ -298,6 +416,9 @@ fn cancel_command(session_id: u64) -> String {
 }
 
 pub async fn cancel_current<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    if !crate::input_policy::VOICE_INPUT_ENABLED {
+        return Ok(());
+    }
     let state = app
         .try_state::<VoiceSessionState>()
         .ok_or_else(|| "语音会话状态不可用".to_owned())?;
@@ -305,15 +426,45 @@ pub async fn cancel_current<R: Runtime>(app: &AppHandle<R>) -> Result<(), String
 }
 
 pub async fn cancel_observed<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    if !crate::input_policy::VOICE_INPUT_ENABLED {
+        return Ok(());
+    }
     let state = app
         .try_state::<VoiceSessionState>()
         .ok_or("语音会话状态不可用")?;
     state.cancel_current().await
 }
 
-async fn send_command(payload: &[u8], reply: Reply) -> Result<Option<Value>, String> {
+async fn send_command(payload: &[u8], reply: Reply<'_>) -> Result<Option<Value>, String> {
+    crate::input_policy::ensure_voice_input()?;
     let deadline = TokioInstant::now() + COMMAND_TIMEOUT;
     command_at(&socket_path()?, payload, reply, deadline, || true).await
+}
+
+/// 应用升级到纯键盘输入时关闭语音服务的两个开关。服务会持久化生效状态，
+/// 不启动事件订阅；未安装/未运行语音服务时也不影响文字对话。
+pub fn disable_voice_input() {
+    tauri::async_runtime::spawn(async {
+        let result = async {
+            let path = socket_path()?;
+            let result = command_at(
+                &path,
+                b"{\"cmd\":\"set_switches\",\"wake\":false,\"asr\":false,\"request_id\":\"keyboard-only-input\"}\n",
+                Reply::Event("switches_settled"),
+                TokioInstant::now() + COMMAND_TIMEOUT,
+                || true,
+            ).await?;
+            match result {
+                Some(event) if event.get("wake").and_then(Value::as_bool) == Some(false)
+                    && event.get("asr").and_then(Value::as_bool) == Some(false) => Ok(()),
+                _ => Err("语音服务未确认关闭".to_owned()),
+            }
+        }.await;
+        match result {
+            Ok(()) => log::info!("input.keyboard_only voice_switches_disabled"),
+            Err(error) => log::debug!("input.keyboard_only voice_service_unavailable error={error}"),
+        }
+    });
 }
 
 /// 语音 Socket 目录候选：优先本会话的 `$XDG_RUNTIME_DIR/bibit`（会话级改造后的
@@ -345,8 +496,7 @@ fn socket_path() -> Result<PathBuf, String> {
     Err(first_error.unwrap_or_else(|| "语音 Socket 目录不可用".to_owned()))
 }
 
-/// 目录必须存在、属于本进程用户、且不含 group/other 权限位；socket 文件存在时
-/// 同样校验类型、属主与权限。
+/// 目录与 Socket 必须存在、属于本进程用户、且不含 group/other 权限位。
 fn validated_socket_path(socket_dir: &std::path::Path) -> Result<PathBuf, String> {
     let dir_metadata = std::fs::symlink_metadata(socket_dir)
         .map_err(|error| format!("语音 Socket 目录不可用: {error}"))?;
@@ -361,7 +511,9 @@ fn validated_socket_path(socket_dir: &std::path::Path) -> Result<PathBuf, String
         }
     }
     let socket = socket_dir.join("tool.sock");
-    if let Ok(metadata) = std::fs::symlink_metadata(&socket) {
+    {
+        let metadata = std::fs::symlink_metadata(&socket)
+            .map_err(|error| format!("语音 Socket 不可用: {error}"))?;
         #[cfg(unix)]
         use std::os::unix::fs::FileTypeExt;
         #[cfg(unix)]
@@ -380,6 +532,9 @@ fn validated_socket_path(socket_dir: &std::path::Path) -> Result<PathBuf, String
 }
 
 pub fn start_bridge<R: Runtime>(app: AppHandle<R>) {
+    if !crate::input_policy::VOICE_INPUT_ENABLED {
+        return;
+    }
     let buffer = app.state::<VoiceEventBuffer>().inner().clone();
     let sessions = app.state::<VoiceSessionState>().inner().clone();
     let bridge_app = app.clone();
@@ -398,7 +553,10 @@ pub fn start_bridge<R: Runtime>(app: AppHandle<R>) {
             sessions,
             generation,
             socket_path,
-            move |connection_generation, event| {
+            move |connection_generation, mut event| {
+                if let Some(object) = event.as_object_mut() {
+                    object.insert("voiceInputRevision".into(), json!(event_sessions.input_revision()));
+                }
                 if let Some(event_name) = event.get("event").and_then(Value::as_str) {
                     let schedule_app = bridge_app.clone();
                     let callback_sessions = event_sessions.clone();
@@ -570,6 +728,9 @@ pub fn stop_bridge<R: Runtime>(app: &AppHandle<R>) {
 /// wake -> listening -> recognizing -> asr_final without a microphone, so the
 /// overlay UI can be visually verified on a headless/manual-less device.
 pub fn start_voice_selftest<R: Runtime>(app: AppHandle<R>) {
+    if !crate::input_policy::VOICE_INPUT_ENABLED {
+        return;
+    }
     if std::env::var_os("BIBIT_VOICE_SELFTEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
         return;
     }
@@ -601,13 +762,14 @@ pub fn start_voice_selftest<R: Runtime>(app: AppHandle<R>) {
             json!({"event":"recognizing","session_id":9001,"text":"你好，我是语音自测"}),
             json!({"event":"asr_final","session_id":9001,"text":"你好，我是语音自测"}),
         ];
-        for event in sequence {
+        for mut event in sequence {
             let generation = sessions
                 .0
                 .lock()
                 .map(|state| state.connection_generation)
                 .unwrap_or(0);
             sessions.observe(generation, &event);
+            event["voiceInputRevision"] = json!(sessions.input_revision());
             buffer.push(event.clone());
             let _ = app.emit(VOICE_TOOL_EVENT, event);
             sleep(Duration::from_secs(3)).await;
@@ -623,14 +785,47 @@ pub fn voice_tool_replay_events<R: Runtime>(
     if window.label() != "voice-overlay" {
         return Err("只有语音输入弹窗能读取语音事件".to_owned());
     }
+    if !crate::input_policy::VOICE_INPUT_ENABLED {
+        return Ok(Vec::new());
+    }
     Ok(state.replay_latest_wake(window.label()))
+}
+
+/// 只读模型状态：转发 Voice 的 `get_model_status`，把 `model_status` 事件原样交给调用方。
+///
+/// 旧版 Voice 不认识这个命令时会回 `BAD_COMMAND`（或到超时），调用方按
+/// `available=false` 降级，不把它当成“缺模型”。这里不改动既有 `get_status` 语义，
+/// 也不发任何加载/预热命令。
+pub(crate) async fn model_status_snapshot() -> Result<Value, String> {
+    let event = send_command(
+        b"{\"cmd\":\"get_model_status\"}\n",
+        Reply::Event("model_status"),
+    )
+    .await?;
+    event.ok_or_else(|| "语音模型状态响应为空".to_owned())
 }
 
 #[tauri::command]
 pub async fn voice_tool_get_status() -> Result<Value, String> {
-    send_command(b"{\"cmd\":\"get_status\"}\n", Reply::Status)
+    let mut status = send_command(b"{\"cmd\":\"get_status\"}\n", Reply::Status)
         .await?
-        .ok_or_else(|| "语音状态响应为空".to_owned())
+        .ok_or_else(|| "语音状态响应为空".to_owned())?;
+
+    // 阈值与识别语言由同一次 `get_status` 的第二个事件 `parameters` 送达。合进状态
+    // 对象后前端才能展示灵敏度滑杆与识别语言（BIT-CONFIG-03 / BIT-CONFIG-13）；
+    // 拿不到参数不算致命——状态本身仍然可用，只是设置项显示为未知。
+    if let Ok(Some(parameters)) = send_command(b"{\"cmd\":\"get_status\"}\n", Reply::Parameters).await
+    {
+        if let (Some(target), Some(source)) = (status.as_object_mut(), parameters.as_object()) {
+            for (key, value) in source {
+                if key != "event" {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    Ok(status)
 }
 
 /// 把外部输入转义成 JSON 字符串内容。控制字符必须转义，否则换行会把一条命令拆成
@@ -681,12 +876,96 @@ pub async fn voice_tool_set_switches(
         .map(|_| ())
 }
 
+/// 切换录音设备。`default` 表示跟随系统默认源，其余取值必须来自服务端枚举出的设备名
+/// （服务端还会再校验一次；这里只挡掉空值，免得发一条必然被拒的命令）。
+#[tauri::command]
+pub async fn voice_tool_set_audio_source(source: String) -> Result<(), String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err("录音设备不能为空".to_owned());
+    }
+    let payload = format!(
+        "{{\"cmd\":\"set_audio_source\",\"source\":\"{}\"}}\n",
+        escape_json_string(source)
+    );
+    send_command(payload.as_bytes(), Reply::Sent)
+        .await
+        .map(|_| ())
+}
+
 #[tauri::command]
 pub async fn voice_tool_set_asr_model(model: String) -> Result<(), String> {
-    if !matches!(model.as_str(), "sensevoice" | "qwen3_asr_0.6b") {
-        return Err("未知的 ASR 模型".to_owned());
+    let _ = model;
+    Err("识别模型由 Gateway 管理，请修改 Gateway 配置".to_owned())
+}
+
+/// 规范化识别语言：小写、去空白、逐个元素校验，整串出现过 `auto` 就收敛成 `auto`
+/// （与服务端同规则）。非法取值直接拒绝而不是回落默认——界面会把这个值显示成已生效，
+/// 而服务端拒绝后生效的仍是旧语言。
+fn normalize_language(language: &str) -> Result<String, String> {
+    if language.trim().is_empty() {
+        return Err("识别语言不能为空".to_owned());
     }
-    let payload = format!("{{\"cmd\":\"set_asr_model\",\"model\":\"{model}\"}}\n");
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in language.split(',') {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() || (token != "auto" && !ASR_LANGUAGES.contains(&token.as_str())) {
+            return Err(format!("不支持的识别语言：{raw}"));
+        }
+        tokens.push(token);
+    }
+    if tokens.iter().any(|token| token == "auto") {
+        return Ok("auto".to_owned());
+    }
+    Ok(tokens.join(","))
+}
+
+/// 设置识别语言。写侧只有这一条命令，读侧由 `get_status` 的 `parameters` 事件带回
+/// `qwen3_language`；服务端改语言不重建后端、不打断现役会话，对下一次识别生效。
+#[tauri::command]
+pub async fn voice_tool_set_language(language: String) -> Result<Value, String> {
+    let language = normalize_language(&language)?;
+    let payload = format!(
+        "{{\"cmd\":\"set_language\",\"language\":\"{}\"}}\n",
+        escape_json_string(&language)
+    );
+    let event = send_command(payload.as_bytes(), Reply::Language(&language))
+        .await?
+        .ok_or_else(|| "语音服务未确认识别语言".to_owned())?;
+    Ok(event)
+}
+
+/// 主动请求设备枚举，等待服务清单；超时不能冒充「没有设备」。
+#[tauri::command]
+pub async fn voice_tool_get_audio_sources() -> Result<Value, String> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let payload = format!(
+        "{{\"cmd\":\"get_status\",\"request_id\":\"{}\"}}\n",
+        escape_json_string(&request_id)
+    );
+    let event = send_command(payload.as_bytes(), Reply::AudioSources(&request_id)).await?;
+    event
+        .and_then(|event| event.get("sources").cloned())
+        .filter(Value::is_array)
+        .ok_or_else(|| "语音服务返回的设备清单无效".to_owned())
+}
+
+/// 唤醒灵敏度。规格把用户语义定在「越灵敏越容易触发」，而服务端的 `kws_threshold`
+/// 是概率阈值、越低越灵敏，所以取值由前端按档位映射后传进来；这里只做与语音服务
+/// 一致的边界校验（`bibit-voice/src/audio/main.cpp` 的 clamp 是 0.05–0.95），
+/// 越界直接拒绝而不是静默夹取——静默夹取会让界面显示的档位与实际生效值不一致。
+///
+/// 只发 `kws_threshold` 一个字段：`set_thresholds` 对未给出的字段沿用当前生效值，
+/// 拼全量请求会把 `kws_score` / `vad_threshold` 等带回本地快照里的旧值。
+#[tauri::command]
+pub async fn voice_tool_set_kws_threshold(threshold: f64) -> Result<(), String> {
+    if !(0.05..=0.95).contains(&threshold) {
+        return Err("灵敏度阈值必须在 0.05 到 0.95 之间".to_owned());
+    }
+    let payload = format!(
+        "{{\"cmd\":\"set_thresholds\",\"kws_threshold\":{:.4}}}\n",
+        threshold
+    );
     send_command(payload.as_bytes(), Reply::Sent)
         .await
         .map(|_| ())
@@ -704,6 +983,7 @@ pub async fn voice_tool_start_manual_asr<R: Runtime>(
 
 /// 原生入口（全局快捷键）启动一次手动录音，不经过 webview。
 pub async fn start_manual_asr() -> Result<(), String> {
+    crate::voice_overlay::resume_voice_mode();
     send_command(b"{\"cmd\":\"start_manual_asr\"}\n", Reply::Sent)
         .await
         .map(|_| ())
@@ -713,9 +993,13 @@ pub async fn start_manual_asr() -> Result<(), String> {
 pub async fn voice_tool_cancel_current<R: Runtime>(
     app: AppHandle<R>,
     window: WebviewWindow<R>,
+    resume_voice_mode: Option<bool>,
 ) -> Result<(), String> {
     if window.label() != "voice-overlay" {
         return Err("该窗口不能取消语音识别".to_owned());
+    }
+    if resume_voice_mode == Some(true) {
+        crate::voice_overlay::resume_voice_mode();
     }
     cancel_current(&app).await
 }
@@ -738,9 +1022,39 @@ mod socket_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        cancel_command, escape_json_string, socket_dirs_for, VoiceEventBuffer, VoiceSessionState,
+        cancel_command, escape_json_string, normalize_language, socket_dirs_for,
+        validated_socket_path, voice_tool_set_asr_model, VoiceEventBuffer, VoiceSessionState,
     };
     use serde_json::json;
+
+    #[test]
+    fn screenshot_revision_survives_missing_voice_socket_reconnections() {
+        let sessions = VoiceSessionState::default();
+        let captured = sessions.input_revision();
+        let bridge = sessions.reset_bridge();
+        for _ in 0..3 {
+            let connection = sessions.begin_connection(bridge).unwrap();
+            assert_eq!(sessions.input_revision(), captured);
+            sessions.disconnect(connection);
+            assert_eq!(sessions.input_revision(), captured);
+        }
+    }
+
+    #[test]
+    fn screenshot_revision_changes_when_another_recording_starts() {
+        let sessions = VoiceSessionState::default();
+        sessions.observe(0, &json!({"event":"asr_state","state":"started","reason":"manual","session_id":1}));
+        let captured = sessions.input_revision();
+        sessions.observe(0, &json!({"event":"recognizing","session_id":1}));
+        assert_eq!(sessions.input_revision(), captured);
+        sessions.observe(0, &json!({"event":"asr_state","state":"started","reason":"manual","session_id":2}));
+        assert_ne!(sessions.input_revision(), captured);
+        let new_recording = sessions.input_revision();
+        sessions.observe(0, &json!({"event":"session_exit","session_id":2}));
+        assert_eq!(sessions.input_revision(), new_recording);
+        sessions.reset_bridge();
+        assert_eq!(sessions.input_revision(), new_recording, "空闲重连不代表新录音");
+    }
 
     #[test]
     fn escape_json_string_keeps_frames_intact() {
@@ -775,9 +1089,46 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn session_directory_without_tool_socket_is_not_a_valid_endpoint() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validated_socket_path(directory.path()).is_err());
+        let socket = directory.path().join("tool.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(validated_socket_path(directory.path()).unwrap(), socket);
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(validated_socket_path(directory.path()).is_err());
+    }
+
     #[test]
     fn cancel_command_keeps_numeric_session_id_and_jsonl_terminator() {
         assert_eq!(cancel_command(7), "{\"cmd\":\"cancel\",\"session_id\":7}\n");
+    }
+
+    #[tokio::test]
+    async fn model_selection_is_rejected_without_contacting_voice() {
+        for model in ["sensevoice", "qwen3-asr", "vendor/custom-asr-v2", ""] {
+            let error = voice_tool_set_asr_model(model.to_owned()).await.unwrap_err();
+            assert!(error.contains("Gateway"), "模型 {model:?} 必须说明管理来源");
+        }
+    }
+
+    #[test]
+    fn language_normalization_matches_the_service_contract() {
+        // 规范取值：小写、去空白、保持逗号列表顺序。
+        assert_eq!(normalize_language("ZH, en").unwrap(), "zh,en");
+        assert_eq!(normalize_language("yue").unwrap(), "yue");
+        // 出现过 auto 就收敛成 auto（服务端只在整串合法时才认它）。
+        assert_eq!(normalize_language("zh,auto").unwrap(), "auto");
+        // 含空元素或未知语言的整串被拒，绝不回落默认——回落等于界面报出一个没生效的值。
+        assert!(normalize_language("").is_err());
+        assert!(normalize_language("zh,").is_err());
+        assert!(normalize_language("fr").is_err());
+        assert!(normalize_language("autozh").is_err());
     }
 
     #[test]
@@ -838,5 +1189,21 @@ mod tests {
         assert_eq!(buffer.replay_latest_wake("first").len(), 2);
         assert_eq!(buffer.replay_latest_wake("first").len(), 0);
         assert_eq!(buffer.replay_latest_wake("second").len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_only_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn keyboard_only_rejects_commands_before_opening_any_service_socket() {
+        for payload in [
+            b"{\"cmd\":\"start_manual_asr\"}\n".as_slice(),
+            b"{\"cmd\":\"set_switches\",\"wake\":true,\"asr\":true}\n".as_slice(),
+            b"{\"cmd\":\"get_status\"}\n".as_slice(),
+        ] {
+            assert_eq!(send_command(payload, Reply::Sent).await.unwrap_err(), "当前仅支持键盘输入");
+        }
     }
 }

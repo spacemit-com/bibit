@@ -1,4 +1,3 @@
-import { useVoiceInputStore } from '@/stores/voice-input-store'
 import { handoffOverlay } from '@/lib/overlay-handoff'
 import { NEW_THREAD_ATTACHMENT_KEY, useChatAttachments } from '@/hooks/useChatAttachments'
 import { useNavigate } from '@tanstack/react-router'
@@ -10,14 +9,10 @@ import {
   ExternalLink,
   MessageSquareText,
   Minus,
-  Pin,
-  PinOff,
   X,
 } from 'lucide-react'
-import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
-import { useState } from 'react'
 import { toast } from 'sonner'
-import { isPlatformTauri } from '@/lib/platform/utils'
+import { byPinnedThenUpdated } from '@/lib/session-pin'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -48,7 +43,6 @@ export function StatusPopupHeader() {
   const previousTargetId = useOverlayConversationStore(state => state.previousTargetId)
   const windowSurface = currentWindowSurface()
   const isVoiceOverlay = windowSurface === 'voice-overlay'
-  const [isPinned, setIsPinned] = useState(isVoiceOverlay)
 
   const legacySessionId = useConversationSyncStore(
     (state) => state.selectedSessionId
@@ -60,6 +54,7 @@ export function StatusPopupHeader() {
   const currentThreadId = useThreads((state) => state.currentThreadId)
   const targetId = useThreads((state) => state.currentThreadTargetId)
   const threads = useThreads((state) => state.threads)
+  const pinned = useThreads((state) => state.pinned)
   const setCurrentThreadId = useThreads((state) => state.setCurrentThreadId)
   const draft = usePrompt((state) => state.prompt)
   const currentSessionId = sessionEvents || isVoiceOverlay ? currentThreadId : legacySessionId
@@ -74,7 +69,8 @@ export function StatusPopupHeader() {
         (!sessionEvents ||
           (Boolean(targetId) && thread.metadata?.targetId === targetId))
     )
-    .sort((left, right) => right.updated - left.updated)
+    // 置顶优先：这里是「最近 8 条」的快速列表，不认置顶会把置顶会话挤出弹窗。
+    .sort(byPinnedThenUpdated(pinned))
     .slice(0, 8)
 
   const flushDraft = () =>
@@ -142,19 +138,6 @@ export function StatusPopupHeader() {
     }
   }
 
-  const togglePinned = () => {
-    const nextPinned = !isPinned
-    setIsPinned(nextPinned)
-    if (isPlatformTauri()) {
-      void getCurrentWebviewWindow()
-        .setAlwaysOnTop(nextPinned)
-        .catch((error) => {
-          setIsPinned(!nextPinned)
-          console.error('无法设置窗口置顶状态', error)
-        })
-    }
-  }
-
   return (
     <header
       data-testid="status-popup-header"
@@ -170,7 +153,7 @@ export function StatusPopupHeader() {
         </div>
         <span className="truncate text-sm font-semibold tracking-tight">BiBit</span>
         {isVoiceOverlay ? (
-          // 会话名即窗口标题：点它切换语音输入的发送目标，不再单占一行下拉框。
+          // 会话名即窗口标题：点它切换当前快捷对话的会话，不再单占一行下拉框。
           <span className="flex min-w-0 items-center gap-1.5">
             <span
               className={`size-1.5 shrink-0 rounded-full ${
@@ -193,22 +176,15 @@ export function StatusPopupHeader() {
           </span>
         )}
       </div>
-      {isVoiceOverlay && currentSessionId && <Button variant="ghost" size="sm" onClick={async () => {
-        if (useOverlayConversationStore.getState().handingOff > 0 || useVoiceInputStore.getState().pending.length > 0) {
+      {isVoiceOverlay && currentSessionId && <Button variant="ghost" size="sm" onClick={() => {
+        // 语音录音/转写已下线：这里只处理交接中的未完成输入，不再调用任何 voice_tool_* IPC。
+        if (useOverlayConversationStore.getState().handingOff > 0) {
           toast.info(t('common:statusPopup.submitBusy'))
           return
         }
         if (!sessionEvents && overlayHasUnfinishedWork()) {
           toast.info(t('common:statusPopup.pendingWork'))
           return
-        }
-        const phase = useVoiceInputStore.getState().phase
-        if (phase === 'listening' || phase === 'recognizing') {
-          useVoiceInputStore.setState({ phase: 'idle' })
-          try { await invoke('voice_tool_cancel_current') } catch (cause) {
-            toast.error(formatRuntimeCommandError(cause))
-            return
-          }
         }
         clearOverlayConversation()
         void navigate({ to: '/status-popup', replace: true })
@@ -257,17 +233,6 @@ export function StatusPopupHeader() {
           </DropdownMenuContent>
         </DropdownMenu>
       ) : null}
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        aria-label={isPinned ? t('common:statusPopup.unpin') : t('common:statusPopup.pinWindow')}
-        title={isPinned ? t('common:statusPopup.unpin') : t('common:statusPopup.pinWindow')}
-        aria-pressed={isPinned}
-        onClick={togglePinned}
-      >
-        {isPinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
-      </Button>
       <Button
         type="button"
         variant="ghost"

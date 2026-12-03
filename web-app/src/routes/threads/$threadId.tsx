@@ -1,8 +1,8 @@
+import { FileSummaryContext } from '@/components/FileSummaryContext'
+import { submitFileSummary } from '@/lib/file-summary'
 import { readSessionKnowledge } from '@/lib/session-knowledge'
 import { usePrompt } from '@/hooks/usePrompt'
 import { useOverlayConversationStore } from '@/stores/overlay-conversation-store'
-import { VoiceComposer } from '@/components/VoiceComposer'
-import { useVoiceSubmission } from '@/hooks/useVoiceSubmission'
 import {
   Fragment,
   lazy,
@@ -103,6 +103,9 @@ import {
   parseContextOverflow,
 } from '@/utils/error'
 import { useTranslation } from '@/i18n/react-i18next-compat'
+import { listen } from '@tauri-apps/api/event'
+import { toast } from 'sonner'
+import { CLI_HANDOFF_FINISHED_EVENT, useCliHandoffStore } from '@/stores/cli-handoff-store'
 import { Button } from '@/components/ui/button'
 import { IconAlertCircle, IconRefresh, IconLoader2 } from '@tabler/icons-react'
 import { useToolApproval } from '@/hooks/useToolApproval'
@@ -112,8 +115,8 @@ import { Shimmer } from '@/components/ai-elements/shimmer'
 import { useMessageQueue } from '@/stores/message-queue-store'
 import { generateThreadTitle } from '@/lib/thread-title-summarizer'
 import { useAutoScroll } from '@/hooks/useAutoScroll'
-import { describeRuntimeCommandError, formatRuntimeCommandError } from '@/lib/runtime-contract'
-import { prepareKnowledgeMessage, type KnowledgeContext } from '@/lib/knowledge-retrieval'
+import { failureSummary, operationFailure, type OperationFailure } from '@/lib/operation-failure'
+import type { KnowledgeContext } from '@/lib/knowledge-retrieval'
 
 const SecurityDemoApprovalTimeline = BIBIT_SECURITY_DEMO
   ? lazy(() =>
@@ -179,6 +182,8 @@ function ThreadDetail() {
   const isVoiceOverlay = currentWindowSurface() === 'voice-overlay'
   const isStatusPopup = currentWindowSurface() === 'status-popup'
   const isCompact = isStatusPopup || isVoiceOverlay
+  // 语音输入已下线：浮窗与主窗口一样固定键盘会话视图，不再按输入方式切换气泡串。
+  // 旧的语音偏好/唤醒事件即使残留，也不会改变这里的渲染分支。
   const serviceHub = useServiceHub()
   const { threadId } = useParams({ from: Route.id })
   const search = useSearch({ from: Route.id })
@@ -194,10 +199,12 @@ function ThreadDetail() {
   const deleteMessage = useMessages((state) => state.deleteMessage)
   const currentThread = useRef<string | undefined>(undefined)
   const runtimeEnabled = useRuntimeStore((state) => state.enabled)
+  const runtimeId = useRuntimeStore((state) => state.runtimeId)
   const sessionEvents = useRuntimeStore(
     (state) => Boolean(state.enabled && state.capabilities?.sessionEvents)
   )
   const session = useSessionConversation(threadId, sessionEvents, anchorSeq)
+  const cliHandoffActive = useCliHandoffStore((state) => Boolean(state.bySession[threadId]))
   const durableSessions = useRuntimeStore(
     (state) =>
       state.capabilities ? state.capabilities.durableSessions && !state.capabilities.sessionEvents : false
@@ -219,7 +226,7 @@ function ThreadDetail() {
     (state) => state.activeRuns[threadId]
   )
   const controllerTransition = useRef<Promise<void>>(Promise.resolve())
-  const [controllerError, setControllerError] = useState<string>()
+  const [controllerError, setControllerError] = useState<OperationFailure>()
   const [controllerAttempt, setControllerAttempt] = useState(0)
   const [controllerReady, setControllerReady] = useState(
     !durableSessions || isStatusPopup
@@ -265,7 +272,7 @@ function ThreadDetail() {
           if (!nextActive) return
           console.error('Failed to attach Runtime Session:', threadId, error)
           if (!disposed && active) {
-            setControllerError(formatRuntimeCommandError(error))
+            setControllerError(operationFailure('chat:controllerFailed', error))
           }
         })
     }
@@ -344,6 +351,27 @@ function ThreadDetail() {
     (s) => !!s.embeddingThreads[threadId]
   )
   const { t } = useTranslation()
+
+  // CLI 退出后后端会广播；只有命中当前会话时才重新接管，避免误触发别的会话。
+  useEffect(() => {
+    if (!sessionEvents) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void listen<{ sessionId: string }>(CLI_HANDOFF_FINISHED_EVENT, ({ payload }) => {
+      if (disposed || payload?.sessionId !== threadId) return
+      setControllerAttempt((attempt) => attempt + 1)
+      toast.info(t('chat:cliHandoffEnded'))
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [sessionEvents, threadId, t])
 
   // llama-server's overflow string is raw English; localize it, interpolating
   // the parsed request/context token counts when available.
@@ -1046,7 +1074,7 @@ function ThreadDetail() {
         if (disposed) return
         console.error('Failed to fetch messages for thread:', threadId, error)
         if (durableSessions) {
-          setControllerError(`run_failed: ${String(error)}`)
+          setControllerError(operationFailure('chat:sessionReadFailed', error))
         }
       })
     return () => {
@@ -1105,36 +1133,11 @@ function ThreadDetail() {
   const processAndSendMessage = useCallback(
     async (
       text: string,
-      files?: Array<{ type: string; mediaType: string; url: string; resourceId?: string }>,
-      enableKnowledge?: boolean,
+      files?: Array<{ type: string; mediaType: string; url: string; filePath?: string; fileName?: string; fileType?: string }>,
       includeDraftAttachments = true
     ) => {
-      let messageText = text.trim()
+      const messageText = text
       const messageId = generateId()
-
-      // Show preview message with "retrieving" status if knowledge retrieval is needed
-      let knowledgeContext: KnowledgeContext | undefined
-      const needsRetrieval = Boolean(enableKnowledge)
-      if (needsRetrieval) {
-        const previewMessage = {
-          ...newUserThreadContent(threadId, messageText, [], messageId),
-          metadata: { knowledgeRetrieving: true, createdAt: new Date() },
-        }
-        const previewUI = convertThreadMessagesToUIMessages([previewMessage])
-        setChatMessages((prev) => [...prev, ...previewUI])
-      }
-
-      try {
-        const prepared = await prepareKnowledgeMessage(text, enableKnowledge ?? false)
-        messageText = prepared.question
-        knowledgeContext = prepared.context
-
-      } finally {
-        // 失败必须继续抛给输入框，只有发送被接受后才能清除草稿和附件。
-        if (needsRetrieval) {
-          setChatMessages((prev) => prev.filter((m) => m.id !== messageId))
-        }
-      }
       // Cancel any in-flight title summarization so it doesn't compete with this request
       titleAbortRef.current?.abort()
       titleAbortRef.current = null
@@ -1298,16 +1301,6 @@ function ThreadDetail() {
         }
         pendingAssistantParentId.current = messageId
       }
-      if (knowledgeContext) {
-        userMessage = {
-          ...userMessage,
-          metadata: {
-            ...(userMessage.metadata ?? {}),
-            knowledgeContext,
-            createdAt: new Date(),
-          },
-        }
-      }
       addMessage(userMessage)
 
       // Build parts for AI SDK. Derive media file parts from the resolved
@@ -1377,12 +1370,11 @@ function ThreadDetail() {
 
     const sendText = (
       text: string,
-      files?: Array<{ type: string; mediaType: string; url: string }>,
-      enableKnowledge?: boolean
+      files?: Array<{ type: string; mediaType: string; url: string }>
     ) => {
       if (initialMessageSentRef.current === threadId) return
       initialMessageSentRef.current = threadId
-      void processAndSendMessage(text, files, enableKnowledge).catch((error) => {
+      void processAndSendMessage(text, files).catch((error) => {
         usePrompt.setState({ prompt: text, draftToken: crypto.randomUUID() })
         console.error('Failed to send initial message:', error)
       })
@@ -1398,10 +1390,9 @@ function ThreadDetail() {
       try {
         const message = JSON.parse(storedMessage) as {
           text: string
-          enableKnowledge?: boolean
           files?: Array<{ type: string; mediaType: string; url: string }>
         }
-        sendText(message.text, message.files, message.enableKnowledge)
+        sendText(message.text, message.files)
       } catch (error) {
         console.error('Failed to parse initial message:', error)
       }
@@ -1451,33 +1442,31 @@ function ThreadDetail() {
   const handleSubmit = useCallback(
     async (
       text: string,
-      files?: Array<{ type: string; mediaType: string; url: string }>,
-      skillIds?: string[],
-      enableKnowledge?: boolean
+      files?: Array<{
+        type: string
+        mediaType: string
+        url: string
+        filePath?: string
+        fileName?: string
+        fileType?: string
+      }>,
+      skillIds?: string[]
     ) => {
       if (sessionEvents) return session.send(
         text,
         undefined,
-        (files ?? []).flatMap(file => 'resourceId' in file && typeof file.resourceId === 'string'
-          ? [{ resourceId: file.resourceId }]
+        (files ?? []).flatMap(file => typeof file.filePath === 'string'
+          ? [{ filePath: file.filePath, fileName: file.fileName, fileType: file.fileType }]
           : []),
-        skillIds ?? [],
-        enableKnowledge ?? false
+        skillIds ?? []
       )
       clearBannerErrors()
-      await processAndSendMessage(text, files, enableKnowledge)
+      await processAndSendMessage(text, files)
     },
     [sessionEvents, session.send, processAndSendMessage, clearBannerErrors]
   )
 
-  const submitVoice = useCallback(async (text: string, id: string) => {
-    if (sessionEvents && session.feed) {
-      await session.send(text, undefined, [], { messageId: id, preserveDraft: true })
-    } else {
-      clearBannerErrors()
-      await processAndSendMessage(text, [], undefined, false)
-    }
-  }, [sessionEvents, session, processAndSendMessage, clearBannerErrors])
+  // 浮窗收起时据此判断还有没有未完成的工作（流式回答、排队输入等）。
   useEffect(() => {
     if (!isVoiceOverlay) return
     useOverlayConversationStore.setState({ busy:
@@ -1487,9 +1476,8 @@ function ThreadDetail() {
     return () => useOverlayConversationStore.setState({ busy: false })
   }, [isVoiceOverlay, effectiveStatus, sessionEvents, session.waiting, session.pending.length])
 
-  useVoiceSubmission(threadId, isVoiceOverlay && (sessionEvents
-    ? session.ready && !session.waiting
-    : controllerReady && !controllerError && effectiveStatus === 'ready'), submitVoice)
+  // 语音转写自动提交已下线：不再挂载 useVoiceSubmission。迟到的 pending/readyId
+  // 只会留在 store 里，绝不会被这里当成用户输入发送出去。
 
   // Versioning helpers --------------------------------------------------------
 
@@ -1975,6 +1963,12 @@ function ThreadDetail() {
   }, [chatMessages])
 
   return (
+    <FileSummaryContext.Provider value={{
+      busy: effectiveStatus === 'streaming' || effectiveStatus === 'submitted' || session.waiting,
+      send: sessionEvents && session.ready && runtimeId ? (scope, reference) => submitFileSummary(
+        { sessionId: threadId, targetId: session.feed?.targetId, runtimeId }, scope, reference, session.send
+      ) : undefined,
+    }}>
     <div className={cn(
       'flex flex-col',
       isCompact
@@ -1983,12 +1977,12 @@ function ThreadDetail() {
     )}>
       {!isCompact && (
         <HeaderPage>
-          <div className="flex items-center justify-between w-full pr-2">
-            <SessionExpertChip agentId={sessionExpertId} enabled={runtimeEnabled} />
+          <div className="flex min-w-0 w-full items-center justify-between gap-3 pr-2">
             <RuntimeControls
               threadId={threadId}
               afterMessageId={chatMessages.at(-1)?.id}
             />
+            <SessionExpertChip agentId={sessionExpertId} enabled={runtimeEnabled} />
           </div>
         </HeaderPage>
       )}
@@ -2013,6 +2007,11 @@ function ThreadDetail() {
             <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={leaveAnchor}>
               {t('chat:backToLatest')}
             </Button>
+          </div>
+        )}
+        {cliHandoffActive && (
+          <div className="flex items-center gap-2 border-b bg-secondary/40 px-3 py-1.5" role="status">
+            <span className="truncate text-xs text-muted-foreground">{t('chat:cliHandoffBanner')}</span>
           </div>
         )}
         {/* Messages Area */}
@@ -2104,9 +2103,11 @@ function ThreadDetail() {
                     hideActions
                     isAnimating={false}
                   />
-                  <div className="flex items-center justify-end gap-2 text-xs text-muted-foreground" role="status">
-                    <span>{input.status === 'sending' ? t('chat:inputSending') : input.status === 'unknown' ? t('chat:inputUnknown') : input.status === 'failed' ? t('chat:inputFailed') : t('chat:inputReceived')}</span>
-                    {(input.status === 'unknown' || input.status === 'failed') && (
+                  <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                    <span role="status" className={cn('min-w-0 break-words', input.status === 'failed' && 'text-destructive')}>
+                      {input.status === 'sending' ? t('chat:inputSending') : input.status === 'unknown' ? t('chat:inputUnknown') : input.status === 'failed' ? (input.failure ? failureSummary(input.failure) : t('chat:inputFailed')) : t('chat:inputReceived')}
+                    </span>
+                    {!input.retryUnavailable && (input.status === 'unknown' || input.status === 'failed') && (
                       <Button variant="ghost" size="sm" disabled={!session.ready || session.waiting} onClick={() => void session.send(input.content, input).catch(() => undefined)}>{t('chat:retryAsIs')}</Button>
                     )}
                   </div>
@@ -2177,7 +2178,7 @@ function ThreadDetail() {
                     <div className="flex-1">
                       <p className="text-sm font-medium text-destructive mb-1">
                         {oomError
-                          ? 'llama.cpp ran out of memory'
+                          ? t('chat:llamacppOutOfMemory')
                           : backendError
                             ? t('chat:backendGgmlError')
                             : t('chat:contextExhausted')}
@@ -2247,7 +2248,7 @@ function ThreadDetail() {
         </div>
 
         {/* Chat Input - Fixed at bottom */}
-        <div className="py-4 mx-auto w-full md:w-4/5 xl:w-4/6">
+        <div className={cn('py-4 mx-auto w-full md:w-4/5 xl:w-4/6', isCompact && 'shrink-0')}>
           {sessionEvents && session.error && (
             <div role="alert" className="rounded-lg border border-destructive/20 bg-destructive/10 px-4 py-3 text-sm text-destructive">
               {session.error}
@@ -2263,12 +2264,9 @@ function ThreadDetail() {
               role="alert"
               className="rounded-lg border border-destructive/20 bg-destructive/10 px-4 py-3 text-sm text-destructive"
             >
-              {controllerError.startsWith('controller_busy:')
+              {controllerError.code === 'controller_busy'
                 ? t('chat:controllerBusy')
-                : t('chat:controllerFailed')}
-              <div className="mt-1 text-xs text-muted-foreground">
-                {describeRuntimeCommandError(controllerError)}
-              </div>
+                : failureSummary(controllerError)}
               <Button
                 variant="outline"
                 size="sm"
@@ -2295,16 +2293,18 @@ function ThreadDetail() {
               {t('chat:sessionReadHalted')}
             </div>
           ) : (
-            isVoiceOverlay ? (
-              <VoiceComposer busy={effectiveStatus === 'streaming' || effectiveStatus === 'submitted'} waiting={sessionEvents && session.waiting} onStop={handleStop}>
-                <ChatInput surface="overlay" model={threadModel} onSubmit={handleSubmit} onStop={handleStop} chatStatus={effectiveStatus} />
-              </VoiceComposer>
-            ) : (
-              <ChatInput model={threadModel} onSubmit={handleSubmit} onStop={handleStop} chatStatus={effectiveStatus} />
-            )
+            // 浮窗与主窗口共用同一个键盘输入区；不再包 VoiceComposer 的语音/键盘切换层。
+            <ChatInput
+              surface={isVoiceOverlay ? 'overlay' : 'main'}
+              model={threadModel}
+              onSubmit={handleSubmit}
+              onStop={handleStop}
+              chatStatus={effectiveStatus}
+            />
           )}
         </div>
       </div>
     </div>
+    </FileSummaryContext.Provider>
   )
 }

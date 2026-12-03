@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { emitTo } from '@tauri-apps/api/event'
 import { ulid } from 'ulidx'
 import { getServiceHub } from '@/hooks/useServiceHub'
 import { Fzf } from 'fzf'
@@ -11,6 +12,16 @@ import { useAppState } from '@/hooks/useAppState'
 import { useRuntimeStore } from '@/stores/runtime-store'
 import { useConversationCardState } from '@/stores/conversation-card-state'
 import i18n from '@/i18n/setup'
+import { readSessionPin, sessionPinTarget, writeSessionPin } from '@/lib/session-pin'
+import { isPlatformTauri } from '@/lib/platform/utils'
+
+const notifyDeletedSession = (sessionId: string, targetId?: string) => {
+  if (!isPlatformTauri()) return
+  void emitTo('voice-overlay', 'conversation-thread-deleted', { sessionId, targetId })
+    .catch(error => console.error('Failed to notify overlay of deleted session:', error))
+  void emitTo('main', 'conversation-thread-deleted', { sessionId, targetId })
+    .catch(error => console.error('Failed to notify main window of deleted session:', error))
+}
 
 type ThreadState = {
   threads: Record<string, Thread>
@@ -21,6 +32,9 @@ type ThreadState = {
   getCurrentThread: () => Thread | undefined
   setThreads: (threads: Thread[]) => void
   getFavoriteThreads: () => Thread[]
+  /** 置顶会话（BIT-NAV-02）：id → true，权威来源是 localStorage，见 lib/session-pin。 */
+  pinned: Record<string, boolean>
+  togglePin: (threadId: string) => void
   getThreadById: (threadId: string) => Thread | undefined
   toggleFavorite: (threadId: string) => void
   deleteThread: (threadId: string) => Promise<void>
@@ -75,6 +89,7 @@ export const useThreads = create<ThreadState>()((set, get) => ({
   isLoadingThreads: true,
   setThreadsLoading: (loading) => set({ isLoadingThreads: loading }),
   searchIndex: null,
+  pinned: {},
   setThreads: (threads) => {
     const threadMap = threads.reduce(
       (acc: Record<string, Thread>, thread) => {
@@ -106,9 +121,26 @@ export const useThreads = create<ThreadState>()((set, get) => ({
       (t) => t.id !== TEMPORARY_CHAT_ID && t.title
     )
 
-    set({
-      threads: threadMap,
-      searchIndex: titleSearchIndex(filteredForSearch),
+    set((state) => {
+      // 置顶状态不在 Runtime 的会话数据里，必须按 (targetId, sessionId) 从本地读回来，
+      // 否则重启（或每次摘要刷新重建列表）都会把置顶丢掉。setThreads 也会被按
+      // target 过滤后的子集调用，所以只覆盖这次带回来的会话，别清掉别的 target 的置顶。
+      // 不在这里剪枝孤儿键：Runtime 侧消失的会话会带走自己的键没有用户可见影响
+      // （会话 id 不复用），显式删除的三条路径（deleteThread / deleteAllThreads /
+      // clearAllThreads）已经各自清键。
+      const pinned = { ...state.pinned }
+      for (const thread of Object.values(threadMap)) {
+        if (readSessionPin(sessionPinTarget(thread.metadata?.targetId as string | undefined), thread.id)) {
+          pinned[thread.id] = true
+        } else {
+          delete pinned[thread.id]
+        }
+      }
+      return {
+        threads: threadMap,
+        searchIndex: titleSearchIndex(filteredForSearch),
+        pinned,
+      }
     })
   },
   getFilteredThreads: (searchTerm: string) => {
@@ -167,10 +199,15 @@ export const useThreads = create<ThreadState>()((set, get) => ({
   deleteThread: async (threadId) => {
     const thread = get().threads[threadId]
     if (!thread) return
+    const targetId = thread.metadata?.targetId as string | undefined
     await getServiceHub().threads().deleteThread(
       threadId,
-      thread.metadata?.targetId as string | undefined
+      targetId
     )
+    notifyDeletedSession(threadId, targetId)
+    // 会话已经删了，置顶键也要跟着删——与 deleteAllThreads / clearAllThreads 同一口径：
+    // 不看内存里的 pinned（刷新可能已把它换过引用），也不依赖下面那次 identity 早退。
+    writeSessionPin(sessionPinTarget(targetId), threadId, false)
     if (get().threads[threadId] !== thread) return
 
     useConversationCardState.getState().clearSession(threadId, thread.metadata?.targetId as string | undefined)
@@ -182,8 +219,12 @@ export const useThreads = create<ThreadState>()((set, get) => ({
     set((state) => {
       const remainingThreads = { ...state.threads }
       delete remainingThreads[threadId]
+      const pinned = { ...state.pinned }
+      // 只删内存映射不够：下次 setThreads 会按本地键把置顶读回来，所以键在上面已经删掉。
+      delete pinned[threadId]
       return {
         threads: remainingThreads,
+        pinned,
         searchIndex: titleSearchIndex(
           Object.values(remainingThreads).filter(
             (t) => t.id !== TEMPORARY_CHAT_ID && t.title
@@ -207,8 +248,14 @@ export const useThreads = create<ThreadState>()((set, get) => ({
       threadsToDeleteIds.forEach((threadId) => {
         cleanupVectorDB(threadId)
         const targetId = state.threads[threadId]?.metadata?.targetId as string | undefined
+        // 「删除所有会话」是删干净：置顶（本地偏好）不能把条目从删除范围里排掉，
+        // 但键要跟着删，否则下次同名会话回来会带着旧置顶。
+        writeSessionPin(sessionPinTarget(targetId), threadId, false)
         void getServiceHub().threads().deleteThread(threadId, targetId)
-          .then(() => useConversationCardState.getState().clearSession(threadId, targetId))
+          .then(() => {
+            useConversationCardState.getState().clearSession(threadId, targetId)
+            notifyDeletedSession(threadId, targetId)
+          })
           .catch((error: unknown) => console.error('Failed to delete thread', error))
       })
 
@@ -219,9 +266,17 @@ export const useThreads = create<ThreadState>()((set, get) => ({
         },
         {} as Record<string, Thread>
       )
+      const pinned = Object.keys(state.pinned).reduce(
+        (acc, threadId) => {
+          if (remainingThreads[threadId]) acc[threadId] = true
+          return acc
+        },
+        {} as Record<string, boolean>
+      )
 
       return {
         threads: remainingThreads,
+        pinned,
         searchIndex: titleSearchIndex(
           Object.values(remainingThreads).filter(
             (t) => t.id !== TEMPORARY_CHAT_ID && t.title
@@ -240,13 +295,18 @@ export const useThreads = create<ThreadState>()((set, get) => ({
         useAppState.getState().clearThreadState(threadId)
         cleanupVectorDB(threadId)
         const targetId = state.threads[threadId]?.metadata?.targetId as string | undefined
+        writeSessionPin(sessionPinTarget(targetId), threadId, false)
         void getServiceHub().threads().deleteThread(threadId, targetId)
-          .then(() => useConversationCardState.getState().clearSession(threadId, targetId))
+          .then(() => {
+            useConversationCardState.getState().clearSession(threadId, targetId)
+            notifyDeletedSession(threadId, targetId)
+          })
           .catch((error: unknown) => console.error('Failed to delete thread', error))
       })
 
       return {
         threads: {},
+        pinned: {},
         currentThreadId: undefined,
         searchIndex: titleSearchIndex([]),
       }
@@ -274,6 +334,26 @@ export const useThreads = create<ThreadState>()((set, get) => ({
   },
   getFavoriteThreads: () => {
     return Object.values(get().threads).filter((thread) => thread.isFavorite)
+  },
+  togglePin: (threadId) => {
+    set((state) => {
+      const thread = state.threads[threadId]
+      if (!thread) return state
+      const next = !state.pinned[threadId]
+      // 先落盘再改内存：localStorage 是置顶的权威来源，反过来写会出现「界面置顶了、
+      // 重启就没了」的假成功。存储不可用时下面仍按本次意图更新，本次界面能立刻反映
+      // 点击，但下一次 setThreads 回填会按「读不到置顶」把它抹掉——存储不可用是系统
+      // 边界，不做额外兜底（隐私模式/配额满没有可用的恢复动作）。
+      writeSessionPin(
+        sessionPinTarget(thread.metadata?.targetId as string | undefined),
+        threadId,
+        next
+      )
+      const pinned = { ...state.pinned }
+      if (next) pinned[threadId] = true
+      else delete pinned[threadId]
+      return { pinned }
+    })
   },
   getThreadById: (threadId: string) => {
     return get().threads[threadId]

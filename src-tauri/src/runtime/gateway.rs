@@ -543,11 +543,11 @@ impl MinimalRuntimeGateway {
     pub async fn session_attachment_delete(
         &self,
         session: &str,
-        resource_id: &str,
+        file_path: &str,
     ) -> Result<(), RuntimeError> {
         self.require_ready().await?;
         self.driver
-            .session_attachment_delete(session, resource_id)
+            .session_attachment_delete(session, file_path)
             .await
     }
     pub async fn session_cancel(
@@ -2395,7 +2395,7 @@ fn commit_run_envelope(
     (driver_session_id, pending_permissions)
 }
 
-fn map_driver_event(event: DriverEvent, runtime_owned_approvals: bool) -> RuntimeEvent {
+pub(super) fn map_driver_event(event: DriverEvent, runtime_owned_approvals: bool) -> RuntimeEvent {
     match event {
         DriverEvent::TextDelta {
             message_id, delta, ..

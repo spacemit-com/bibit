@@ -2,6 +2,7 @@ import { ServiceHub } from '@/services'
 import { Attachment } from '@/types/attachment'
 import { toast } from 'sonner'
 import i18n from '@/i18n'
+import { failureSummary, operationFailure } from '@/lib/operation-failure'
 
 type AttachmentProcessingStatus = 'processing' | 'done' | 'error' | 'clear_all'
 
@@ -155,9 +156,12 @@ export const processAttachmentsForSend = async (
       } catch (err) {
         console.error(`Failed to ingest image ${img.name}:`, err)
         notifyUpdate(img.name, 'error')
-        const desc = formatAttachmentError(err)
-        toast.error(i18n.t('common:ingestImageFailed'), { description: desc })
-        throw err instanceof Error ? err : new Error(desc)
+        // 界面只给已知运行时摘要或按操作回退；原始错误留在日志与上行诊断里。
+        const failure = operationFailure('common:attachmentErrors.ingestImageFailed', err)
+        toast.error(i18n.t('common:ingestImageFailed'), {
+          description: failureSummary(failure),
+        })
+        throw err instanceof Error ? err : new Error(formatAttachmentError(err))
       }
     }
   }
@@ -300,9 +304,12 @@ export const processAttachmentsForSend = async (
     } catch (err) {
       console.error(`Failed to ingest ${doc.name}:`, err)
       notifyUpdate(doc.name, 'error')
-      const desc = formatAttachmentError(err)
-      toast.error(i18n.t('common:indexAttachmentsFailed'), { description: desc })
-      throw err instanceof Error ? err : new Error(desc)
+      // 同图片：已知运行时码走摘要，未知只给文档处理的操作性回退。
+      const failure = operationFailure('common:attachmentErrors.ingestDocumentFailed', err)
+      toast.error(i18n.t('common:indexAttachmentsFailed'), {
+        description: failureSummary(failure),
+      })
+      throw err instanceof Error ? err : new Error(formatAttachmentError(err))
     }
   }
 

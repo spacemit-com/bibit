@@ -171,7 +171,7 @@ pub trait RuntimeDriver: Send + Sync {
     async fn session_attachment_delete(
         &self,
         _session_id: &str,
-        _resource_id: &str,
+        _file_path: &str,
     ) -> Result<(), RuntimeError> {
         Err(unsupported("Session attachments"))
     }

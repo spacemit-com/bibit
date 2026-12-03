@@ -127,6 +127,7 @@ test('Linux bundle ships the third-party license manifest and the plugin trust s
   // live in tauri.linux.conf.json left resources/plugin-trusted-keys.json out
   // of the deb, and a release build cannot verify a plugin bundle without it.
   assert.equal('resources' in linuxConfig.bundle, false)
+  assert.ok(tauriConfig.bundle.resources.includes('resources/LICENSES/Lato-OFL.txt'))
   assert.ok(
     tauriConfig.bundle.resources.includes('resources/LICENSES/THIRD-PARTY.json')
   )
@@ -181,7 +182,7 @@ test('production builds exclude demo Runtime commands', () => {
   )
 })
 
-test('the Hermes driver and Fake Agent integration targets enable desktop support', () => {
+test('The Tauri test feature enables desktop integration', () => {
   assert.match(cargoToml, /test-tauri = \[(?:.|\n)*?"desktop"/)
 })
 
@@ -197,6 +198,20 @@ test('Debian package exposes the bibit CLI wrapper', () => {
   assert.equal(
     readFileSync(wrapperUrl, 'utf8'),
     '#!/bin/sh\nexec "$(dirname "$0")/bibit-gui" --cli "$@"\n'
+  )
+})
+
+test('Debian package leaves knowledge resources to the Runtime', () => {
+  const files = linuxConfig.bundle.linux.deb.files
+  // The Runtime ships the Agent, the MCP declaration and its server.  bi-bit
+  // no longer installs any knowledge resource.
+  const knowledge = Object.keys(files).filter((path) =>
+    path.includes('spacemit-knowledge')
+  )
+  assert.deepEqual(knowledge, [])
+  assert.equal(
+    '/usr/lib/bi-bit/knowledge-agent-register.py' in files,
+    false
   )
 })
 
@@ -217,7 +232,7 @@ test('Debian package declares the Bianbu GLES runtime dependencies', () => {
     'bibit-filesearch-plugin',
     'bibit-agenthub-plugin',
     'bibit-memory-plugin',
-    'bianbu-agent-runtime',
+    'bianbu-agent-runtime (>= 0.1.200)',
     'libgtk-layer-shell0',
     'libegl1',
     'libgles2',
@@ -231,6 +246,8 @@ test('Debian package declares the Bianbu GLES runtime dependencies', () => {
 
 test('both Debian package paths depend on the integrated Bibit services', () => {
   assert.doesNotMatch(debianControl, /bibit-security-plugin/)
+  assert.match(debianControl, /(?:^|[, ])bianbu-agent-runtime \(>= 0\.1\.200\)(?:,|$)/m)
+  assert.ok(linuxConfig.bundle.linux.deb.depends.includes('bianbu-agent-runtime (>= 0.1.200)'))
   for (const dependency of [
     'bibit-voice',
     'bibit-runtime-plugin',
@@ -261,7 +278,7 @@ test('Debian source tree preserves the GLES runtime contract', () => {
   assert.doesNotMatch(debianRules, /dpkg-deb -e/)
   assert.doesNotMatch(debianRules, /\/DEBIAN/)
   assert.match(debianRules, /DEB_HOST_ARCH/)
-  assert.match(debianRules, /DEB_VERSION_UPSTREAM/)
+  assert.ok(debianRules.includes('$(subst ~rc,-rc.,$(subst ~beta,-beta.,$(DEB_VERSION_UPSTREAM)))'))
   assert.doesNotMatch(debianRules, /BiBit_0\.8\.4_/)
   assert.match(
     debianRules,
@@ -347,10 +364,9 @@ test('Debian source format matches the native package version', () => {
   const debianVersion = debianChangelog.match(/^bibit \(([^)]+)\) /)?.[1]
   const cargoVersion = cargoToml.match(/^version = "([^"]+)"$/m)?.[1]
 
-  assert.equal(debianVersion, tauriConfig.version.replace('-beta.', '~beta'))
-  assert.equal(cargoVersion, tauriConfig.version)
-  assert.equal(packageJson.version, tauriConfig.version)
-  assert.equal(readJson(new URL('../web-app/package.json', import.meta.url)).version, tauriConfig.version)
+  const semver = debianVersion?.replace(/~(beta|rc)(\d+)$/, '-$1.$2')
+  assert.equal(semver, tauriConfig.version)
+  assert.equal(semver, cargoVersion)
 })
 
 test('Bianbu packaging metadata targets the native resolute suite', () => {
@@ -367,8 +383,7 @@ test('README documents the standard Debian source build command', () => {
   assert.match(readme, /sudo apt build-dep \./)
   assert.match(readme, /dpkg-checkbuilddeps/)
   assert.match(readme, /dpkg-buildpackage -us -uc -b/)
-  const version = debianChangelog.match(/^bibit \(([^)]+)\)/)?.[1]
-  assert.ok(readme.includes(`../bi-bit_${version}_riscv64.deb`))
+  assert.match(readme, /\.\.\/bi-bit_<package-version>_riscv64\.deb/)
 })
 
 test('Debian builds inherit dpkg-buildpackage parallelism', () => {

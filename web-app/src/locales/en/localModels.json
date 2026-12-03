@@ -1,0 +1,53 @@
+{
+  "title": "Local models",
+  "trigger": "Local models: {{summary}}",
+  "dialog": "Local model status",
+  "refresh": "Refresh model status",
+  "stale": "Refresh needed",
+  "oneProblem": "1 local capability needs preparation",
+  "problems": "{{count}} local capabilities need preparation",
+  "pending": "Preparing local models",
+  "unknown": "Some model statuses are unconfirmed",
+  "ready": "Local models are ready",
+  "refreshFailed": "Could not refresh model status. Try again.",
+  "refreshFailedCached": "Could not refresh. Showing the last known status.",
+  "loadingStatus": "Checking model status…",
+  "notChecked": "Model status is unconfirmed. Select Refresh to try again.",
+  "additional": "Other installed or preparing models ({{count}})",
+  "onDemand": "Installed models load on demand. Checking their status does not download or load them.",
+  "embeddingNote": "Embedding status reflects the model service only. The memory service determines the results of memory searches.",
+  "updatedAt": "Updated at {{time}}",
+  "previousStatus": "{{status}} (last known status)",
+  "downloadProgress": "{{model}} download progress",
+  "diagnostics": "Diagnostic details",
+  "recentFault": "Last fault: {{message}}",
+  "recentFaultAt": "Last fault ({{time}}): {{message}}",
+  "intentServiceUnconfirmed": "The model is loaded, but the intent service has not confirmed availability.",
+  "memoryUnconfigured": "No model is configured.",
+  "memoryStateUnconfirmed": "Configured · runtime status unconfirmed",
+  "labels": {
+    "memoryRecall": "Memory recall",
+    "memorySummary": "Memory summarization",
+    "localIntent": "Local intent recognition",
+    "intentMatching": "Intent matching",
+    "languageModel": "Language model",
+    "textEmbedding": "Text embedding model"
+  },
+  "states": {
+    "disabled": "Not enabled",
+    "unknown": "Unconfirmed",
+    "missing": "Not installed",
+    "downloading": "Preparing",
+    "installed": "Installed · loads on demand",
+    "loading": "Loading",
+    "loaded": "Loaded",
+    "error": "Failed"
+  },
+  "notices": {
+    "noIntentBinding": "The intent service did not report the models it uses.",
+    "unknownIntentBinding": "The models used by the intent service are unconfirmed.",
+    "unknownLanguageService": "Language model service status is unconfirmed.",
+    "unknownEmbeddingService": "Text embedding service status is unconfirmed.",
+    "unknownMemoryBinding": "The models used by the memory service are unconfirmed."
+  }
+}

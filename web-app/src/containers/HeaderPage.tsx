@@ -12,6 +12,7 @@ import { useLocation, useNavigate } from '@tanstack/react-router'
 import { route } from '@/constants/routes'
 import { useSettingsNavigation } from '@/hooks/useSettingsNavigation'
 import { useTranslation } from '@/i18n'
+import { LocalModelStatusControl } from '@/components/LocalModelStatus'
 
 type HeaderPageProps = {
   children?: ReactNode
@@ -113,6 +114,7 @@ const HeaderPage = memo(function HeaderPage({
         >
           {children}
         </div>
+        <LocalModelStatusControl />
       </div>
     </div>
   )

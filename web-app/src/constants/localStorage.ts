@@ -29,6 +29,8 @@ export const localStorageKey = {
   latestJanModel: 'latest-jan-model',
   defaultEmbeddingModel: 'default-embedding-model',
   pausedDownloads: 'paused-downloads',
+  pluginRestartRoute: 'plugin-restart-route',
+  pluginBundleDirectory: 'plugin-bundle-directory',
 }
 
 export const CACHE_EXPIRY_MS = 1000 * 60 * 60 * 24
